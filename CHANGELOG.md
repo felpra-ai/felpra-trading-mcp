@@ -6,6 +6,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+- README: wording no longer reads as trading advice — "signals it's acting on", "before recommending",
+  the "BTC BUY 0.82" example (now a signal score) and "24/7 live" (now "updated continuously, public beta —
+  no uptime guarantee") are replaced. Positioning copy itself is unchanged.
+- Package classifier `Development Status :: 4 - Beta` (was `5 - Production/Stable`) — the hosted service is a
+  public beta.
+- PRIVACY.md summary follows the hosted policy dated 2026-10-16 (connection-URL referral label `ref`).
+- Claude Code plugin: MCP server `type` is `http` (was `streamable-http`, not a documented value);
+  marketplace owner contact is `contact@oneqaz.com`.
+
 ## [0.5.0] - 2026-10-17
 
 Full resync with the hosted server (`api.oneqaz.com/mcp` as of 2026-10-17) — the first code sync since

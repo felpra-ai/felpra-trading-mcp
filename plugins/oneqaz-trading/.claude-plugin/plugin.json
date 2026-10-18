@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "mcpServers": {
     "oneqaz-trading": {
-      "type": "streamable-http",
+      "type": "http",
       "url": "https://api.oneqaz.com/mcp"
     }
   }
