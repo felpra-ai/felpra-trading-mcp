@@ -15,10 +15,11 @@ This document covers two different situations:
 **The full policy (English / 한국어) is <https://api.oneqaz.com/privacy>**, published identically at
 <https://oneqaz.com/privacy> and served by this package's `health_route.py`. It is written to meet
 Korea's Personal Information Protection Act (PIPA) and to inform users in the EU/EEA and UK.
-This section is a summary only; the hosted page governs. Last updated: **2026-10-16** (connection-URL referral label `ref`, fixed list; 2026-10-14: AI apps can connect on the free plan without an API key — "Connect free"; 2026-10-08: optional account connection for AI apps — OAuth).
+This section is a summary only; the hosted page governs. Last updated: **2026-10-19** (service description clarified: market information computed from live market prices, with only trades, positions and P&L being paper trading — no change to how personal information is processed; 2026-10-16: connection-URL referral label `ref`, fixed list; 2026-10-14: AI apps can connect on the free plan without an API key — "Connect free"; 2026-10-08: optional account connection for AI apps — OAuth).
 
-OneQAZ is a research-information service. Outputs are paper-trading research signals, **not
-investment advice**. OneQAZ does not execute trades, hold funds, or accept financial transactions.
+OneQAZ is a market-information service: signal scores are computed from live market prices, and the trades,
+positions and P&L it shows are paper trading. It is **not investment advice** and does not make buy or sell
+recommendations. OneQAZ does not execute trades, hold funds, or accept financial transactions.
 
 | Topic | Summary |
 |---|---|
