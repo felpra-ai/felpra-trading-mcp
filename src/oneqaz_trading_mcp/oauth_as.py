@@ -493,8 +493,8 @@ def build_routes(provider: Optional[OneqazProvider] = None) -> List[Any]:
             try:
                 return await handler(request)
             except Exception:
-                logger.error("[OAUTH] %s 처리 중 내부 오류", request.url.path, exc_info=True)
-                if request.url.path == "/oauth/consent":
+                logger.error("[OAUTH] %s 처리 중 내부 오류", request.scope.get("path"), exc_info=True)
+                if request.scope.get("path") == "/oauth/consent":
                     return _page("일시 장애", "<h1>잠시 후 다시 시도하세요</h1><p>인가 서버 내부 오류입니다.</p>", 503)
                 return JSONResponse({"error": "temporarily_unavailable",
                                      "error_description": "authorization server error"}, status_code=503)

@@ -6,6 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security
+- Path-based gates (rate limit / OAuth-protected tools / usage ledger, and the OAuth error handler) now read
+  the routed `scope["path"]` instead of `request.url.path`, which Starlette < 1.0.1 rebuilt from the Host
+  header (CVE-2026-48710, "BadHost").
+- Dependency floors: `starlette>=1.3.1` (CVE-2026-48710, CVE-2026-48817, CVE-2026-48818, CVE-2026-54282,
+  CVE-2026-54283) and `mcp>=1.30.0` (CVE-2026-59951).
+
 ### Changed
 - README: wording no longer reads as trading advice — "signals it's acting on", "before recommending",
   the "BTC BUY 0.82" example (now a signal score) and "24/7 live" (now "updated continuously, public beta —

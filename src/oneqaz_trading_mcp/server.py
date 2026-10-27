@@ -822,7 +822,9 @@ def _create_rate_limit_middleware():
 
     class RateLimitMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
-            if not request.url.path.startswith("/mcp"):
+            # [2026-10-26 SEC] request.url.path 는 Host 헤더로 재구성된다(Starlette<1.0.1 BadHost,
+            # CVE-2026-48710) — 라우터가 실제로 매칭하는 scope["path"] 로 게이트해야 인증/티어 우회가 불가.
+            if not request.scope.get("path", "").startswith("/mcp"):
                 return await call_next(request)
 
             # Cloudflare sends CF-Connecting-IP
