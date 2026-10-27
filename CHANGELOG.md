@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-10-27
+
 ### Security
 - Path-based gates (rate limit / OAuth-protected tools / usage ledger, and the OAuth error handler) now read
   the routed `scope["path"]` instead of `request.url.path`, which Starlette < 1.0.1 rebuilt from the Host
