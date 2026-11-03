@@ -42,31 +42,17 @@ def fq_prediction_accuracy(data: Dict[str, Any]) -> List[str]:
     if not summary:
         return ["OneQAZ 시스템의 자기보정 상태도 함께 보시겠어요?"]
 
-    # 약한 카테고리 + 강한 카테고리 식별
-    weakest = None
-    strongest = None
-    for cat, targets in summary.items():
-        if not isinstance(targets, dict):
-            continue
-        for tgt, lags in targets.items():
-            if not isinstance(lags, dict):
-                continue
-            for lag, info in lags.items():
-                if not isinstance(info, dict):
-                    continue
-                acc = _safe_float(info.get("accuracy"))
-                samples = info.get("samples") or 0
-                if samples >= 30:
-                    if weakest is None or acc < weakest[0]:
-                        weakest = (acc, cat, tgt)
-                    if strongest is None or acc > strongest[0]:
-                        strongest = (acc, cat, tgt)
-
+    # [2026-10-28 카나리 J-01 · KD1] 외부 셀과 같은 정의(T-06 객체)에서 고른다 — 원본 EMA `accuracy` 금지,
+    #   DEPRECATED·기준선 없는 셀은 숫자로 인용하지 않는다.
+    from oneqaz_trading_mcp.accuracy_metric import cell_phrase, pick_phrase_cells
+    picked = pick_phrase_cells(summary)
     qs = []
-    if weakest and weakest[0] < 0.5:
-        qs.append(f"{weakest[1]}→{weakest[2]} 카테고리 정확도가 {weakest[0]*100:.0f}% 로 약한데, 시스템이 어떻게 보정중인지 보시겠어요?")
-    if strongest and strongest[0] > 0.55:
-        qs.append(f"가장 정확한 {strongest[1]}→{strongest[2]} ({strongest[0]*100:.0f}%) 패턴의 월별 추세도 보여드릴까요?")
+    if picked["weakest"]:
+        cat, tgt, _lag, obj = picked["weakest"]
+        qs.append(f"{cat}→{tgt} 셀은 기준선 아래입니다({cell_phrase(obj)}). 시스템이 어떻게 보정 중인지 보시겠어요?")
+    if picked["strongest"]:
+        cat, tgt, _lag, obj = picked["strongest"]
+        qs.append(f"{cat}→{tgt} 셀은 기준선을 넘었습니다({cell_phrase(obj)}). 월별 추세도 보여드릴까요?")
     qs.append("최근 OneQAZ 가 만든 활성 예측 5개도 볼까요?")
     return qs
 
@@ -234,18 +220,40 @@ def fq_strategy_distribution(data: Dict[str, Any]) -> List[str]:
 # Signals (3)
 # ===========================================================================
 
+
+def _skill_ranked(market: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """[2026-10-19 카나리 M-14] '|점수| 1위 예시' 안내는 실력 셀(skill_proven) 행만. 셀 표가 없으면 그대로."""
+    from oneqaz_trading_mcp.skill_cells import cell_status
+    out = []
+    for s in rows:
+        st = cell_status(market, s.get("interval"), s.get("regime_label")).get("status")
+        if st == "unknown":
+            return rows
+        if st == "skill_proven":
+            out.append(s)
+    return out
+
+
 def fq_signals(data: Dict[str, Any]) -> List[str]:
     signals = data.get("signals") or []
     if not signals:
-        return ["시그널 파이프라인이 도는지 결정 이력으로 확인해드릴까요?"]
+        # [2026-10-19 카나리 M-02] 운영자 점검 문구 대신 현재 상태 요약을 묻는다
+        if (data.get("meta") or {}).get("session_state") == "closed":
+            return ["장 마감 상태입니다. 이 종목·시장의 마지막 세션 상태 요약을 볼까요?"]
+        return ["이 종목·시장의 현재 상태 요약을 볼까요?"]
     qs = []
-    strong = [s for s in signals if isinstance(s, dict) and _safe_float(s.get("confidence", 0)) > 0.7]
-    if strong:
-        sym = strong[0].get("symbol") or strong[0].get("coin")
+    # [2026-10-18 첫접촉 D1·CF4] '가장 강한 신호(미보정 confidence > 0.7)' → |점수| 1위 예시
+    ranked = sorted(
+        (s for s in signals if isinstance(s, dict) and s.get("signal_score") is not None),
+        key=lambda s: abs(_safe_float(s.get("signal_score", 0))), reverse=True,
+    )
+    ranked = _skill_ranked(data.get("market_id") or "crypto", ranked)
+    if ranked:
+        sym = ranked[0].get("symbol") or ranked[0].get("coin")
         if sym:
-            qs.append(f"가장 강한 신호인 {sym} 의 상세 + 이력을 볼까요?")
+            qs.append(f"|점수| 1위 예시인 {sym} 의 상세 + 이력을 볼까요? (순위는 적중 신뢰도가 아님)")
     qs.append("이 신호들의 role 별 분포를 확인해볼까요?")
-    qs.append("시그널이 실제 매매 결정으로 이어졌는지 보시겠어요?")
+    qs.append("시그널 뒤에 시뮬레이션 체결이 있었는지 보시겠어요?")
     return qs
 
 
@@ -278,7 +286,7 @@ def fq_role_analysis(data: Dict[str, Any]) -> List[str]:
 def fq_latest_decisions(data: Dict[str, Any]) -> List[str]:
     decisions = data.get("decisions") or []
     if not decisions:
-        return ["시그널 파이프라인이 신호를 만드는지 확인해드릴까요?"]
+        return ["이 시장의 최근 시그널을 대신 볼까요?"]  # [2026-10-19 M-02] 운영자 문구 제거
     return [
         f"최근 결정 {len(decisions)}개가 실제 거래로 어떻게 이어졌는지 보시겠어요?",
         "이 결정들이 어떤 전략 분포에서 나왔는지 확인해볼까요?",
@@ -345,7 +353,7 @@ def fq_sector_correlations(data: Dict[str, Any]) -> List[str]:
     if pairs and isinstance(pairs[0], dict):
         a = pairs[0].get("a")
         if a:
-            qs.append(f"가장 강한 pair 인 {a} 의 lead-lag 관계를 자세히 볼까요?")
+            qs.append(f"|상관| 1위 pair 에 속한 그룹 {a} 의 구성·연결 맥락을 볼까요?")
     qs.append("이 섹터 구조에서 macro 인과 그래프로 layer 를 올려볼까요?")
     return qs
 
@@ -384,7 +392,7 @@ def fq_daily_brief(data: Dict[str, Any]) -> List[str]:
     if sigs:
         sym = sigs[0].get("symbol") if isinstance(sigs[0], dict) else None
         if sym:
-            qs.append(f"가장 강한 신호인 {sym} 을 자세히 볼까요?")
+            qs.append(f"|점수| 순위 예시 첫 번째인 {sym} 의 입력·근거를 볼까요?")
     if data.get("active_predictions_count", 0) > 0:
         qs.append("OneQAZ 가 현재 record 로 남긴 활성 예측을 보시겠어요?")
     if data.get("losing_count", 0) > 0:

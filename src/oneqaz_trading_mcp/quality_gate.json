@@ -1,0 +1,10 @@
+{
+  "_doc": "MCP 정보량 게이트 임계값 (2026-10-19 카나리 후속 M-15, 사용자 승인 Q6 권고값). 외부 주체 응답에만 적용한다(mcps/quality_gate.py). 기준선 = ai_brain/main_pc_tasks/diag_mcp_canary_followup_phase0_2026_10_19.md §3-3. 값을 바꾸면 그 근거를 같은 커밋에서 이 파일 _doc 또는 진단 문서에 남길 것.",
+  "nan_ratio_max": 0.20,
+  "saturation_ratio_max": 0.50,
+  "same_value_min_rows": 3,
+  "stale_days": 30,
+  "macro_sensitivity_saturated_at": 0.99,
+  "accuracy_near_zero": 0.05,
+  "accuracy_near_zero_min_samples": 30
+}

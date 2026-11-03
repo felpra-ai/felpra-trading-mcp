@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-엔티티 타입별 조립 — symbol · group · market (Stage A 1차 묶음, 제안서 ED3)
+엔티티 타입별 조립 — symbol · group · market (Stage A 1차 묶음, 제안서 ED3) · macro · news (2차 묶음, 2026-10-18)
 ===========================================================================
 섹션의 뜻 (req 6.2):
   upstream   — 이 엔티티를 움직이는 것 (소속 그룹·상위계층 lead·앞서는 종목 / 그룹이면 소속 시장 / 시장이면 거시 가설)
@@ -19,12 +19,13 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from oneqaz_trading_mcp.compliance import INTERPRETATION, to_bias
+from oneqaz_trading_mcp.entity import lead_observation as LO
 from oneqaz_trading_mcp.entity import links as L
 from oneqaz_trading_mcp.entity import sources as S
 from oneqaz_trading_mcp.entity.assembler import SECTIONS, assemble, gap, headline_item, unresolved
-from oneqaz_trading_mcp.entity.resolver import resolve_group, resolve_market, resolve_symbol
+from oneqaz_trading_mcp.entity.resolver import resolve_group, resolve_macro, resolve_market, resolve_news, resolve_symbol
 from oneqaz_trading_mcp.entity.session import (
-    data_basis, epoch_from_any, iso_from_any, iso_utc, kst_label, session_state, structure_basis,
+    data_basis, epoch_from_any, iso_from_any, iso_utc, kst_label, session_state, structure_as_of, structure_basis,
 )
 
 logger = logging.getLogger("MarketMCP")
@@ -173,7 +174,7 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
     if basket_only:
         self_block = {
             "coverage": "basket_only", "signal": None,
-            "note": (f"{sym} has no per-symbol research signal in OneQAZ; it is tracked only as a member of "
+            "note": (f"{sym} has no per-symbol signal in OneQAZ; it is tracked only as a member of "
                      f"structure group(s) {', '.join(gids) or '(none)'} in {m}. The group state is in upstream."),
         }
         gaps.append(gap("self", "data_unavailable", f"{sym} is outside the per-symbol signal universe of {m}."))
@@ -219,12 +220,16 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
         gaps.append(gap("upstream", "not_linked", f"{sym} is not a member of any OneQAZ structure group in {m}."))
 
     # upstream ② 상위계층(거시·ETF·바스켓) lead-lag
+    n_lead_obs = 0
     cl_rows = _safe("upstream", gaps, "cross-layer lead-lag links", lambda: S.cross_layer_for_follow(m, sym), None)
     if cl_rows is not None:
         skill = _safe("upstream", gaps, "cross-layer forward test", lambda: S.cross_layer_skill(m), None)
         mm = _safe("upstream", gaps, "macro category members", S.macro_category_members, {}) or {}
         cl_links, cl_excl = L.cross_layer_links(m, cl_rows, L.cross_layer_validation(m, skill),
                                                 direction="follow", macro_members=mm, structure=structure)
+        # [2026-10-18 카나리 후속 CF9] 선행 대상(거시·ETF·바스켓)의 직전 확정 세션 실현값 — 없으면 null + gap
+        n_lead_obs = _safe("upstream", gaps, "lead target observations",
+                           lambda: LO.attach_lead_observations(m, cl_links, gaps, "upstream", structure), 0) or 0
         sections["upstream"] += cl_links
         if not cl_links:
             cov = _safe("upstream", gaps, "cross-layer coverage", lambda: S.cross_layer_coverage(m), {}) or {}
@@ -241,6 +246,13 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
         sections["upstream"] += up
         sections["peers"] += peers
         n_stale = len(pl["stale_rows"])
+        from oneqaz_trading_mcp.peer_link_meta import candidate_pairs as _cand, stale_gap as _peer_stale   # [2026-10-23 ZD7(a)]
+        _sg = _peer_stale(pl["batch_at"], run=pl.get("run"))
+        if _sg:   # 계약 enum 안의 'stale' — 탈락 행(stale_rows)과 다른 '배치 자체가 오래됨'
+            gaps.append(gap("peers", "stale", _sg["detail"]))
+        _c = _cand()
+        _cand_txt = (f" Each run tests {_c['tests_per_run']} lead-lag pairs ({_c['universe']}; lags "
+                     f"{_c['lags_minutes']} min; kept when {_c['kept_when']}).")
         if n_stale:
             gaps.append(gap("peers", "stale",
                             f"{n_stale} older symbol lead-lag link(s) for {sym} were not reconfirmed in the latest "
@@ -248,10 +260,10 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
         if not pl["rows"] and not n_stale:
             gaps.append(gap("peers", "data_unavailable",
                             f"Symbol lead-lag links are computed only for the top 30 {m} symbols by 15m volume "
-                            f"(14-day window); {sym} has none."))
+                            f"(14-day window); {sym} has none." + _cand_txt))
         elif pl["rows"] and not peers:
             gaps.append(gap("peers", "not_linked",
-                            f"In the latest run no symbol followed {sym} with |ρ| ≥ 0.30."))
+                            f"In the latest run no symbol followed {sym} with |ρ| ≥ 0.30." + _cand_txt))
 
     # downstream — 단일 종목엔 해당 없음
     gaps.append(gap("downstream", "not_applicable",
@@ -287,7 +299,7 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
     label = f"{sym} ({ent['name']}, {m})" if ent.get("name") else f"{sym} ({m})"
     if basket_only:
         head.append(headline_item(
-            f"{label} has no per-symbol research signal; OneQAZ tracks it as a member of structure group "
+            f"{label} has no per-symbol signal; OneQAZ tracks it as a member of structure group "
             f"{', '.join(gids)}", as_of=iso_utc(data_ts), basis=basis, horizon="not_applicable",
             calibration="not_applicable"))
     elif self_block.get("signal") and (self_block["signal"].get("combined") or {}).get("signal_score") is not None:
@@ -301,12 +313,12 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
         g = structure["groups"][gids[0]]
         ob = L.group_observation(g, structure.get("updated_at"))
         cal, _ = _structure_calibration_text(m)
+        _sb = structure_basis(m, structure.get("updated_ts"), session)
+        _s_asof, _s_phrase = structure_as_of(m, structure.get("updated_ts"), _sb)  # [10-21 S13] 데이터 기준 시각
         head.append(headline_item(
             f"{sym} belongs to OneQAZ structure group {gids[0]} ({g.get('symbols', '?')} members); group 1d "
-            f"direction {ob['direction_1d'] or 'n/a'}, regime_avg {ob['regime_avg']} as of "
-            f"{kst_label(structure.get('updated_ts'))}",
-            as_of=structure.get("updated_at"),
-            basis=structure_basis(m, structure.get("updated_ts"), session), horizon="1d group direction",
+            f"direction {ob['direction_1d'] or 'n/a'}, regime_avg {ob['regime_avg']} as of {_s_phrase}",
+            as_of=_s_asof, basis=_sb, horizon="1d group direction",
             calibration=cal))
     stat = [lk for lk in sections["upstream"] if lk["evidence"]["kind"] == "statistical"]
     if stat:
@@ -334,7 +346,8 @@ def symbol_context(symbol: Any, market_id: Optional[str] = None, limit: Any = LI
         tool=tool, entity=ent, resolution=res, self_block=self_block, sections=sections, totals=totals,
         limits={"upstream": lim, "peers": lim, "downstream": lim, "news": news_lim + MARKET_WIDE_FALLBACK},
         gaps=gaps, headline=head, data_as_of=iso_utc(data_ts), session_state=session, basis=basis,
-        extra_interpretation=[INTERPRETATION["impact_level"]] if sections["news"] else None,
+        extra_interpretation=(([INTERPRETATION["impact_level"]] if sections["news"] else [])
+                              + ([LO.INTERPRETATION] if n_lead_obs else [])) or None,
     )
     return payload, nav
 
@@ -370,7 +383,8 @@ def group_context(group: Any, market_id: Optional[str] = None, limit: Any = LIMI
         "regime_dominant": g.get("regime_dominant"),
         "regime_avg": round(ra, 2) if ra is not None else None,
         "per_interval": per, "interval_conflict": bool(g.get("conflicts")),
-        "as_of": upd,
+        # [2026-10-26 카나리 session 위험 1 · WD2] as_of = 데이터 기준 시각(S13), 분석기 산출 시각은 computed_at
+        "as_of": structure_as_of(m, upd_ts, basis)[0], "computed_at": iso_from_any(upd),
     }
 
     # upstream — 소속 시장(정의) · 거시→그룹은 매핑 원천 없음
@@ -403,6 +417,8 @@ def group_context(group: Any, market_id: Optional[str] = None, limit: Any = LIMI
         skill = _safe("downstream", gaps, "cross-layer forward test", lambda: S.cross_layer_skill(m), None)
         b_links, _ = L.cross_layer_links(m, cl, L.cross_layer_validation(m, skill), direction="basket",
                                          macro_members={}, structure=structure)
+        # [2026-10-18 카나리 후속 CF9] 이 바스켓이 앞서는 종목의 최소 관측값(엔티티 req §6.4) — 종전엔 첨부 호출이 없었다
+        _safe("downstream", gaps, "target observations", lambda: _attach_symbol_observations(m, b_links), None)
         sections["downstream"] += b_links
     weights = g.get("volume_weights") or {}
     mems = sorted(structure["members"].get(gid, []),
@@ -423,15 +439,16 @@ def group_context(group: Any, market_id: Optional[str] = None, limit: Any = LIMI
                     "News items are not tagged with sectors or structure groups (news_events.sector is empty)."))
 
     cal, _sk = _structure_calibration_text(m)
+    s_asof, s_phrase = structure_as_of(m, upd_ts, basis)  # [10-21 S13] 데이터 기준 시각(계산 시각은 meta.computed_at)
     head = [headline_item(
         f"{gid} ({m}, {g.get('symbols', '?')} members): 1d direction {per.get('1d', {}).get('direction') or 'n/a'}, "
-        f"regime_avg {self_block['regime_avg']} as of {kst_label(upd_ts)}",
-        as_of=upd, basis=basis, horizon="1d group direction", calibration=cal)]
+        f"regime_avg {self_block['regime_avg']} as of {s_phrase}",
+        as_of=s_asof, basis=basis, horizon="1d group direction", calibration=cal)]
     if keep:
         top = ", ".join(k for _, k, _ in keep[:3])
         head.append(headline_item(
             f"{gid} has {len(mems)} member symbols; first by volume weight: {top}",
-            as_of=upd, basis=basis, horizon="not_applicable", calibration="not_applicable (definition)"))
+            as_of=s_asof, basis=basis, horizon="not_applicable", calibration="not_applicable (definition)"))
     if sections["peers"]:
         top = max(sections["peers"], key=lambda lk: abs(lk["evidence"]["value"]))
         ev = top["evidence"]
@@ -449,6 +466,7 @@ def group_context(group: Any, market_id: Optional[str] = None, limit: Any = LIMI
         tool=tool, entity=ent, resolution=res, self_block=self_block, sections=sections, totals=totals,
         limits={"upstream": lim, "peers": lim, "downstream": members_lim, "news": lim},
         gaps=gaps, headline=head, data_as_of=upd, session_state=session, basis=basis,
+        data_through=s_asof if m != "crypto" else None, computed_at=upd,
         extra_interpretation=[INTERPRETATION["regime_avg"], INTERPRETATION["structure_calibration"]],
     )
     return payload, nav
@@ -474,7 +492,10 @@ def market_context(market: Any, limit: Any = LIMIT_DEFAULT) -> Tuple[Dict, List]
     basis = structure_basis(m, upd_ts, session)
     overall = (structure or {}).get("overall") or {}
     self_block: Dict[str, Any] = {
-        "structure_regime": {"regime": overall.get("regime"), "score": S.num(overall.get("score")), "as_of": upd},
+        # [2026-10-26 카나리 session 위험 1 · WD2] 종전 as_of = 분석기 산출 시각(updated_at) — 데이터 시각처럼 읽혔다.
+        #   헤드라인과 같은 데이터 기준 시각(10-21 S13 structure_as_of)을 쓰고 산출 시각은 computed_at 으로 나눈다.
+        "structure_regime": {"regime": overall.get("regime"), "score": S.num(overall.get("score")),
+                             "as_of": structure_as_of(m, upd_ts, basis)[0], "computed_at": iso_from_any(upd)},
         "groups_tracked": len((structure or {}).get("groups") or {}),
     }
     if (structure or {}).get("extra", {}).get("index_spread"):
@@ -514,10 +535,11 @@ def market_context(market: Any, limit: Any = LIMIT_DEFAULT) -> Tuple[Dict, List]
             gaps.append(gap("news", "not_linked", f"No news tagged with {m} in the last {MARKET_NEWS_HOURS}h."))
 
     cal, _ = _structure_calibration_text(m)
+    s_asof, s_phrase = structure_as_of(m, upd_ts, basis)  # [10-21 S13] 데이터 기준 시각(계산 시각은 meta.computed_at)
     head = [headline_item(
         f"{m} structure regime {overall.get('regime') or 'n/a'} (score {S.num(overall.get('score'))}), "
-        f"{self_block['groups_tracked']} groups tracked as of {kst_label(upd_ts)}; session {session}",
-        as_of=upd, basis=basis, horizon="1d group direction", calibration=cal)]
+        f"{self_block['groups_tracked']} groups tracked as of {s_phrase}; session {session}",
+        as_of=s_asof, basis=basis, horizon="1d group direction", calibration=cal)]
     if self_block.get("global_macro_regime"):
         gm = self_block["global_macro_regime"]
         head.append(headline_item(
@@ -528,7 +550,7 @@ def market_context(market: Any, limit: Any = LIMIT_DEFAULT) -> Tuple[Dict, List]
         far = [lk["target"]["id"] + f" ({lk['target_observation']['regime_avg']})" for lk in sections["downstream"][:3]]
         head.append(headline_item(
             f"Groups furthest from the middle regime stage: {', '.join(far)}",
-            as_of=upd, basis=basis, horizon="1d group direction", calibration=cal))
+            as_of=s_asof, basis=basis, horizon="1d group direction", calibration=cal))
 
     nav = []
     if sections["downstream"]:
@@ -538,8 +560,389 @@ def market_context(market: Any, limit: Any = LIMIT_DEFAULT) -> Tuple[Dict, List]
         tool=tool, entity=ent, resolution=res, self_block=self_block, sections=sections, totals=totals,
         limits={"upstream": lim, "peers": lim, "downstream": max(lim, members_lim), "news": news_lim},
         gaps=gaps, headline=head, data_as_of=upd, session_state=session, basis=basis,
+        data_through=s_asof if m != "crypto" else None, computed_at=upd,
         extra_interpretation=[INTERPRETATION["regime_avg"], INTERPRETATION["structure_calibration"]]
         + ([INTERPRETATION["impact_level"]] if sections["news"] else []),
         order_note=order_note,
+    )
+    return payload, nav
+
+
+# ─── macro (2차 묶음, 2026-10-18) ─────────────────────────────────────────
+
+MACRO_NEWS_HOURS = 24
+MACRO_SESSION = "not_applicable"   # 거시 계기는 시장별 세션이 아니다(선물·외환·지수 혼합)
+
+
+def _per_interval(blk: Dict[str, Any]) -> Dict[str, Any]:
+    out = {}
+    for iv, b in (blk.get("per_interval") or {}).items():
+        ra = S.num(b.get("regime_avg"))
+        out[iv] = {"role": b.get("role"), "direction": b.get("direction"),
+                   "regime_avg": round(ra, 2) if ra is not None else None,
+                   "regime_dominant": b.get("regime_dominant"), "instruments": b.get("symbols")}
+    return out
+
+
+def macro_context(macro: Any, limit: Any = LIMIT_DEFAULT) -> Tuple[Dict, List]:
+    tool = "get_macro_context"
+    res = resolve_macro(macro)
+    if res["status"] != "resolved":
+        return unresolved(tool, res, "macro category"), []
+    ent = dict(res["entity"])
+    cat = ent["id"]
+    lim, _members_lim, news_lim = _limits(limit)
+    gaps: List[Dict[str, str]] = []
+    sections: Dict[str, List[Dict[str, Any]]] = {s: [] for s in SECTIONS}
+    totals: Dict[str, int] = {}
+
+    # self — 글로벌 레짐 카테고리 상태 (resolver 가 방금 읽었다)
+    gc = S.global_regime_categories() or {}
+    blk = (gc.get("categories") or {}).get(cat) or {}
+    upd = iso_from_any(gc.get("updated_at"))
+    upd_ts = epoch_from_any(upd)
+    ra = S.num(blk.get("regime_avg"))
+    mm = _safe("self", gaps, "macro category members", S.macro_category_members, {}) or {}
+    instruments = [({"id": sym, "name": v["name_ko"]} if v.get("name_ko") else {"id": sym})
+                   for sym, v in sorted(mm.items()) if v.get("category") == cat]
+    self_block: Dict[str, Any] = {
+        "category": cat,
+        "regime_avg": round(ra, 2) if ra is not None else None,
+        "regime_dominant": blk.get("regime_dominant"),
+        "instruments_tracked": blk.get("symbols"),
+        "per_interval": _per_interval(blk),
+        "instruments": instruments,
+        "as_of": upd,
+    }
+    # [2026-10-23 카나리 Z-02 · ZD2·ZD3] 지표 자체 방향과 위험자산 함의 분리(엔티티 tool 은 내부 소비자 없음 — 원천에서)
+    from oneqaz_trading_mcp.macro_labels import INTERPRETATION as _ML_INTERP, annotate as _ml_annotate, claim_phrase as _ml_claim
+    _ml_annotate(cat, self_block)
+    self_block["label_interpretation"] = _ML_INTERP
+
+    # upstream / peers — 거시 ↔ 거시 lead-lag
+    g_rows = _safe("upstream", gaps, "macro-to-macro lead-lag", lambda: S.macro_graph_edges(cat), None)
+    if g_rows is not None:
+        up, peers, cnt = L.macro_graph_links(cat, g_rows)
+        sections["upstream"] += up
+        sections["peers"] += peers
+        batch = max((epoch_from_any(r.get("computed_at")) or 0 for r in g_rows), default=0) or None
+        if not cnt["rows"]:
+            for s in ("upstream", "peers"):
+                gaps.append(gap(s, "data_unavailable",
+                                f"Macro-to-macro lead-lag is not computed for {cat} (it is not among the categories "
+                                "the macro causality job reads)."))
+        else:
+            if cnt["nan"]:
+                gaps.append(gap("upstream", "data_quality",
+                                f"{cnt['nan']} of {cnt['rows']} stored macro-to-macro correlations involving {cat} are "
+                                f"NaN in the latest run ({kst_label(batch)}) and are not served."))
+            if cnt["below_threshold"]:
+                gaps.append(gap("peers", "insufficient_sample",
+                                f"{cnt['below_threshold']} finite macro-to-macro correlation(s) involving {cat} did "
+                                "not meet the writer threshold (|rho| >= 0.15, p < 0.05) and are not served."))
+            if not up:
+                gaps.append(gap("upstream", "not_linked",
+                                f"No macro category passed the threshold as preceding {cat}."))
+            if not peers:
+                gaps.append(gap("peers", "not_linked",
+                                f"No macro category passed the threshold as following {cat}."))
+
+    # downstream ① 시장 (influence map 가설) ② 앞서는 종목 (cross_layer macro 층) ③ 그룹 = gap
+    mi = _safe("downstream", gaps, "macro influence map", lambda: S.macro_influence_for_category(cat), None)
+    n_markets = 0
+    if mi is not None:
+        mk = L.macro_market_links(mi["cells"], mi["tuned_at"])
+        sections["downstream"] += mk
+        n_markets = len(mk)
+        if not mk:
+            gaps.append(gap("downstream", "data_unavailable",
+                            f"No macro-to-market influence prior is defined for {cat}."))
+    cl = _safe("downstream", gaps, "macro-to-symbol lead-lag links", lambda: S.cross_layer_for_macro(cat), None)
+    if cl is not None:
+        by_m: Dict[str, List[Dict[str, Any]]] = {}
+        for r in cl:
+            m = S.AH_TO_MARKET.get(str(r.get("follow_market") or ""))
+            if m:
+                by_m.setdefault(m, []).append(r)
+        n_sym = 0
+        for m, rows in sorted(by_m.items()):
+            skill = _safe("downstream", gaps, f"cross-layer forward test ({m})", lambda m=m: S.cross_layer_skill(m), None)
+            links, _ = L.cross_layer_links(m, rows, L.cross_layer_validation(m, skill), direction="macro",
+                                           macro_members={})
+            _attach_names(m, links)
+            # [2026-10-18 카나리 후속 CF9] 표적(뒤따르는 종목) 관측 + 앞선 계기(lead_symbol)의 직전 세션 실현값
+            _safe("downstream", gaps, "target observations", lambda links=links, m=m: _attach_symbol_observations(m, links), None)
+            _safe("downstream", gaps, "lead instrument observations",
+                  lambda links=links: LO.attach_macro_lead_observations(links), None)
+            sections["downstream"] += links
+            n_sym += len(links)
+        if not n_sym:
+            gaps.append(gap("downstream", "not_linked",
+                            f"No stable lead-lag link from a {cat} instrument to a tracked symbol is stored "
+                            "(cross-layer links keep only pairs that survive multiple-testing correction)."))
+    gaps.append(gap("downstream", "data_unavailable",
+                    "OneQAZ does not map macro categories to structure groups; links reach markets (hypothesis) "
+                    "and individual symbols (lead-lag) only."))
+
+    # news — 주제 태그 (뉴스 어휘 → 카테고리 사상, exact/related)
+    pairs = S.MACRO_NEWS_TAGS.get(cat) or ()
+    if not pairs:
+        gaps.append(gap("news", "data_unavailable",
+                        f"The news pipeline has no topic tag that corresponds to {cat}, so no news is linked to it."))
+    else:
+        how = dict(pairs)
+        mn = _safe("news", gaps, "macro topic news", lambda: S.macro_news(list(how), MACRO_NEWS_HOURS, news_lim), None)
+        if mn is not None:
+            totals["news"] = mn["total"]
+            for r in mn["rows"]:
+                hit = [t for t in (r.get("macro_categories") or []) if t in how]
+                match = "exact" if any(how[t] == "exact" for t in hit) else "related"
+                sections["news"] += L.news_links([r], metric="news_topic_tag", scope="direct",
+                                                 via=f"topic tag {', '.join(hit)} ({match})")
+            if not mn["total"]:
+                gaps.append(gap("news", "not_linked",
+                                f"No news tagged with {', '.join(how)} in the last {MACRO_NEWS_HOURS}h."))
+            if any(v == "related" for v in how.values()):
+                rel = [t for t, v in how.items() if v == "related"]
+                gaps.append(gap("news", "data_quality",
+                                f"News topic tag(s) {', '.join(rel)} only overlap with {cat} (e.g. 'rates' covers FOMC, "
+                                "policy-rate and CPI headlines); such items are marked 'related' in evidence.via."))
+
+    # headline
+    _d1 = (self_block["per_interval"].get("1d") or {}).get("indicator_direction")
+    _d1m = (self_block["per_interval"].get("1M") or {}).get("indicator_direction")
+    head = [headline_item(
+        f"{cat} ({ent.get('name')}) macro category: indicator stage {self_block['regime_avg']} (7 stages, 4 = middle) - "
+        f"{_ml_claim(cat, self_block)}; 1d indicator {_d1 or 'n/a'}, 1M indicator {_d1m or 'n/a'}, "
+        f"{self_block['instruments_tracked'] or '?'} instruments, as of {kst_label(upd_ts)}",
+        as_of=upd, basis="latest_macro_cycle", horizon="category regime stage",
+        calibration="forward hit rates by category: get_prediction_accuracy")]
+    mk_links = [lk for lk in sections["downstream"] if lk["evidence"]["kind"] == "hypothesis"]
+    if mk_links:
+        parts = [f"{lk['target']['id']} (sensitivity {lk['evidence']['value']}, lag {lk['evidence'].get('lag_hours')}h)"
+                 for lk in mk_links]
+        head.append(headline_item(
+            f"OneQAZ engine prior: {cat} affects {', '.join(parts)}; these are tuned priors, not measured effects",
+            as_of=next((lk["evidence"]["as_of"] for lk in mk_links if lk["evidence"]["as_of"]), upd),
+            basis="engine_prior", horizon="macro category lag hours",
+            calibration="hypothesis; forward hit rates by get_prediction_accuracy"))
+    stat = [lk for lk in sections["downstream"] if lk["evidence"]["kind"] == "statistical"]
+    if stat:
+        top = max(stat, key=lambda lk: abs(lk["evidence"]["value"]))
+        ev, t = top["evidence"], top["target"]
+        val = ev.get("validation") or {}
+        verdict = val.get("verdict") if val.get("status") == "forward_tested" else "not run"
+        head.append(headline_item(
+            f"Highest-|ρ| tracked macro-to-symbol link: {cat} instrument {ev.get('lead_symbol')} leads {t['id']} "
+            f"({t.get('market')}) by {ev['lag_days']}d, ρ={ev['value']:+.2f}, n={ev['n']}; forward test of such "
+            f"links in {t.get('market')}: {verdict}",
+            as_of=ev["as_of"], basis="historical_returns", horizon=f"{ev['lag_days']}d lag",
+            calibration=(f"market-level forward test {verdict}" if verdict != "not run" else "not_forward_tested")))
+
+    nav = []
+    if mk_links:
+        m0 = mk_links[0]["target"]["id"]
+        nav.append(_nav("see_market", "get_market_context", {"market": m0}, f"Market-level context of {m0}."))
+    if stat:
+        t0 = max(stat, key=lambda lk: abs(lk["evidence"]["value"]))["target"]
+        nav.append(_nav("see_symbol", "get_symbol_context", {"symbol": t0["id"], "market_id": t0.get("market")},
+                        f"Context of {t0['id']}, the symbol with the highest-|ρ| link from {cat}."))
+    nav.append(_nav("verify_outcomes", "get_prediction_accuracy", {}, "Forward hit rates of macro-category calls."))
+
+    extra = [INTERPRETATION["macro_regime"]]
+    if sections["upstream"] or sections["peers"]:
+        extra.append(INTERPRETATION["macro_graph"])
+    if sections["news"]:
+        extra += [INTERPRETATION["news_tags"], INTERPRETATION["impact_level"]]
+    payload = assemble(
+        tool=tool, entity=ent, resolution=res, self_block=self_block, sections=sections, totals=totals,
+        limits={"upstream": lim, "peers": lim, "downstream": lim + n_markets, "news": news_lim},
+        gaps=gaps, headline=head, data_as_of=upd, session_state=MACRO_SESSION, basis="latest_macro_cycle",
+        extra_interpretation=extra,
+    )
+    return payload, nav
+
+
+# ─── news (2차 묶음, 2026-10-18) ──────────────────────────────────────────
+
+NEWS_KEYWORD_DAYS = 7
+NEWS_KEYWORD_DAYS_MAX = 14   # sources.news_keyword 비용 실측 기준(7일 67~171ms) — 창을 더 넓히지 않는다
+
+
+def _news_days(days: Any) -> int:
+    try:
+        d = int(days)
+    except (TypeError, ValueError):
+        d = NEWS_KEYWORD_DAYS
+    return max(1, min(d, NEWS_KEYWORD_DAYS_MAX))
+
+
+def news_context(news: Any, days: Any = NEWS_KEYWORD_DAYS, limit: Any = LIMIT_DEFAULT) -> Tuple[Dict, List]:
+    tool = "get_news_context"
+    res = resolve_news(news)
+    if res["status"] != "resolved":
+        return unresolved(tool, res, "news item or keyword"), []
+    if res["entity"]["type"] == "news":
+        return _news_item_context(tool, res, limit)
+    return _news_keyword_context(tool, res, _news_days(days), limit)
+
+
+def _news_self(row: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "id": row.get("id"),
+        "title": (row.get("title_en") or row.get("title") or "").strip()[:300] or None,
+        "title_original": (row.get("title") or "").strip()[:300] or None,
+        "published_at": iso_from_any(row.get("published_at")),
+        "source": row.get("source"),
+        "item_kind": L._ITEM_KIND.get(str(row.get("source") or "").lower(), "news"),
+    }
+    for k in ("sentiment_label", "impact_level", "event_type"):
+        out[k] = row.get(k)
+    return out
+
+
+def _news_item_context(tool: str, res: Dict[str, Any], limit: Any) -> Tuple[Dict, List]:
+    ent = dict(res["entity"])
+    lim, _m, _n = _limits(limit)
+    gaps: List[Dict[str, str]] = []
+    sections: Dict[str, List[Dict[str, Any]]] = {s: [] for s in SECTIONS}
+    row = S.news_by_id(ent["id"])  # resolver 가 방금 읽었다(캐시)
+    self_block = _news_self(row)
+    pub = self_block["published_at"]
+
+    # upstream — 거시 이벤트 묶음은 LLM 단계가 정한다 → 연결로 내지 않는다(req §3 연결을 지어내지 않는다, ED4 와 같은 축)
+    if row.get("macro_event_id"):
+        gaps.append(gap("upstream", "data_quality",
+                        "This item is grouped into an OneQAZ macro event, but that grouping is decided by a language "
+                        "model step, so it is not served as a link (only rule- or statistics-based links are served)."))
+    else:
+        gaps.append(gap("upstream", "not_linked", "This item is not grouped into any OneQAZ macro event."))
+
+    # peers — 같은 클러스터
+    cid = row.get("cluster_id")
+    if cid:
+        cl = _safe("peers", gaps, "news cluster", lambda: S.news_cluster(cid), None)
+        if cl:
+            sections["peers"].append(L.news_cluster_link(cl))
+        elif cl is None and not any(g["section"] == "peers" for g in gaps):
+            gaps.append(gap("peers", "data_unavailable", f"The cluster record {cid} for this item was not found."))
+    else:
+        gaps.append(gap("peers", "not_linked", "This item is not part of any news cluster."))
+
+    # downstream — 시장·종목·주제 태그
+    tags, unmapped = L.news_item_tag_links(row)
+    sections["downstream"] += tags
+    if unmapped:
+        gaps.append(gap("downstream", "data_quality",
+                        f"{unmapped} market tag(s) on this item are not one of crypto, kr_stock, us_stock."))
+    if not tags:
+        gaps.append(gap("downstream", "not_linked", "This item carries no market, symbol or topic tag."))
+    if not any(lk["target"]["type"] == "symbol" for lk in tags):
+        gaps.append(gap("downstream", "not_linked",
+                        "This item is not tagged with an individual symbol (symbol tags come only from issuer feeds "
+                        "such as KR disclosures and investor flow)."))
+    gaps.append(gap("news", "not_applicable", "The entity is itself a news item; see peers for its cluster."))
+
+    def _ids(kind: str) -> str:
+        v = [str(lk["target"]["id"]) for lk in tags if lk["target"]["type"] == kind]
+        return ", ".join(v) if v else "none"
+
+    head = [headline_item(
+        f"News item {ent['id']} ({self_block['source']}, published {kst_label(epoch_from_any(pub))}) is tagged with "
+        f"markets {_ids('market')}; symbol {_ids('symbol')}; topic tags {_ids('news_topic')}; impact_level "
+        f"{self_block.get('impact_level') or 'n/a'} (rule label)",
+        as_of=pub, basis="news_collection", horizon="not_applicable", calibration="not_applicable (tags)")]
+    if sections["peers"]:
+        c = sections["peers"][0]["target"]
+        head.append(headline_item(
+            f"It belongs to news cluster {c['id']} with {c['items']} item(s) "
+            f"({kst_label(epoch_from_any(c.get('first_published_at')))} to "
+            f"{kst_label(epoch_from_any(c.get('last_published_at')))})",
+            as_of=sections["peers"][0]["evidence"]["as_of"] or pub, basis="news_collection",
+            horizon="not_applicable", calibration="not_applicable (rule-based clustering)"))
+
+    nav = []
+    sym = next((lk["target"] for lk in tags if lk["target"]["type"] == "symbol" and lk["target"].get("market")), None)
+    if sym:
+        nav.append(_nav("see_symbol", "get_symbol_context", {"symbol": sym["id"], "market_id": sym["market"]},
+                        f"Context of tagged symbol {sym['id']}."))
+    mk = next((lk["target"]["id"] for lk in tags if lk["target"]["type"] == "market"), None)
+    if mk:
+        nav.append(_nav("see_market", "get_market_context", {"market": mk}, f"Market-level context of {mk}."))
+    cats = sorted({c["category"] for lk in tags if lk["target"]["type"] == "news_topic"
+                   for c in lk["target"].get("macro_categories") or []})
+    if cats:
+        nav.append(_nav("see_macro", "get_macro_context", {"macro": cats[0]}, f"Macro category {cats[0]}."))
+
+    payload = assemble(
+        tool=tool, entity=ent, resolution=res, self_block=self_block, sections=sections, totals={},
+        limits={"upstream": lim, "peers": lim, "downstream": max(lim, len(tags)), "news": lim},
+        gaps=gaps, headline=head, data_as_of=pub, session_state=MACRO_SESSION, basis="news_collection",
+        extra_interpretation=[INTERPRETATION["news_tags"], INTERPRETATION["impact_level"]]
+        + ([INTERPRETATION["news_cluster"]] if sections["peers"] else []),
+    )
+    return payload, nav
+
+
+def _news_keyword_context(tool: str, res: Dict[str, Any], days: int, limit: Any) -> Tuple[Dict, List]:
+    ent = dict(res["entity"])
+    kw = ent["keyword"]
+    lim, _m, news_lim = _limits(limit)
+    gaps: List[Dict[str, str]] = []
+    sections: Dict[str, List[Dict[str, Any]]] = {s: [] for s in SECTIONS}
+    totals: Dict[str, int] = {}
+    q = _safe("downstream", gaps, "news keyword search", lambda: S.news_keyword(kw, days, news_lim), None)
+    total, last_at = 0, None
+    if q is not None:
+        tot = next((r for r in q["agg"] if r.get("k") == "total"), None) or {}
+        total, last_at = int(tot.get("n") or 0), iso_from_any(tot.get("last_at"))
+        by = L.keyword_tag_links(q["agg"])
+        for kind in ("market", "topic", "symbol"):
+            sections["downstream"] += by[kind]
+        totals["downstream"] = sum(len(v) for v in by.values())
+        totals["news"] = total
+        sections["news"] += L.news_links(q["rows"], metric="news_title_keyword_match", scope="direct")
+        if not total:
+            for s in ("downstream", "news"):
+                gaps.append(gap(s, "not_linked",
+                                f"No news title (original or English) in the last {days} day(s) contains the keyword."))
+        elif not by["symbol"]:
+            gaps.append(gap("downstream", "not_linked",
+                            "No matched item is tagged with an individual symbol (symbol tags come only from issuer "
+                            "feeds such as KR disclosures and investor flow)."))
+    self_block = {"keyword": kw, "match_fields": ["title", "title_en"], "window_days": days,
+                  "matches": total if q is not None else None, "last_match_at": last_at}
+    gaps.append(gap("upstream", "not_applicable",
+                    "A keyword query has no upstream; open one item with get_news_context(news=<news id>)."))
+    gaps.append(gap("peers", "not_applicable",
+                    "A keyword query has no peers; open one item with get_news_context(news=<news id>) for its cluster."))
+
+    def _top(kind: str) -> str:
+        v = [lk for lk in sections["downstream"] if lk["evidence"]["metric"] == f"matched_news_count_by_{kind}_tag"]
+        v.sort(key=lambda lk: -(lk["evidence"]["n"] or 0))
+        return ", ".join(f"{lk['target']['id']} ({lk['evidence']['n']})" for lk in v[:3]) or "none"
+
+    head = [headline_item(
+        # 키워드 자체는 claim 에 넣지 않는다 — 사용자 입력이 금지 어휘 점검(E11)을 오염시키지 않게(entity.keyword 에 있다)
+        f"Keyword query (entity.keyword): {total} news item(s) in the last {days} day(s) have it in the title; "
+        f"by market tag {_top('market')}; by topic tag {_top('topic')}; by symbol tag {_top('symbol')}",
+        as_of=last_at or iso_utc(datetime.now(timezone.utc).timestamp()), basis="news_collection",
+        horizon=f"last {days} day(s)", calibration="not_applicable (tag counts)")]
+
+    nav = []
+    if sections["news"]:
+        nav.append(_nav("open_item", "get_news_context", {"news": sections["news"][0]["target"]["id"]},
+                        "Tags and cluster of the most recent matching item."))
+    mk = next((lk["target"]["id"] for lk in sections["downstream"] if lk["target"]["type"] == "market"), None)
+    if mk:
+        nav.append(_nav("see_market", "get_market_context", {"market": mk}, f"Market-level context of {mk}."))
+
+    payload = assemble(
+        tool=tool, entity=ent, resolution=res, self_block=self_block, sections=sections, totals=totals,
+        limits={"upstream": lim, "peers": lim, "downstream": lim, "news": news_lim},
+        gaps=gaps, headline=head, data_as_of=last_at, session_state=MACRO_SESSION, basis="news_collection",
+        extra_interpretation=[INTERPRETATION["news_tags"]] + ([INTERPRETATION["impact_level"]] if sections["news"] else []),
+        order_note={"downstream": "matched item count (evidence.n) descending, then most recent"}
+        if sections["downstream"] else None,
     )
     return payload, nav

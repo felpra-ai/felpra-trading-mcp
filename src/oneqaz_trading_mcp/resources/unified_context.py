@@ -23,6 +23,7 @@ import logging
 import threading
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+import re as _re
 from pathlib import Path
 
 from oneqaz_trading_mcp.config import (
@@ -46,6 +47,9 @@ from oneqaz_trading_mcp.resources.resource_response import (
 )
 
 logger = logging.getLogger("MarketMCP")
+
+# [2026-10-21 S8] regime_flow 의 크로스마켓 상관 블록(제목 줄 + 들여쓴 항목 줄) — 외부 보류 치환용
+_re_cross = _re.compile(r"\[크로스마켓 레짐 상관\](?:\n  [^\n]*)*")
 
 CACHE_TTL_UNIFIED = 120
 
@@ -200,8 +204,15 @@ def _fetch_rows(conn: object, sql: str, params: tuple = ()) -> List[Dict]:
 
 # ─── Level 1: 심볼 단위 내부+외부 병합 ───────────────────────────────────
 
-def _load_internal_symbol_snapshot(market_id: str, symbol: str) -> Dict[str, Any]:
-    """내부 기술적 데이터: 시그널 DB에서 최신 분석"""
+def _load_internal_symbol_snapshot(market_id: str, symbol: str, combined_first: bool = True) -> Dict[str, Any]:
+    """내부 기술적 데이터: 시그널 DB에서 최신 분석.
+
+    [2026-10-18 카나리 후속 F3] 종전 `SELECT * FROM signals ORDER BY timestamp DESC LIMIT 1` 은 interval 조건이
+    없어 한 사이클의 전 인터벌 행(같은 timestamp) 중 아무 행이나 집었다 — 005930 이 combined +0.064 인데
+    이 resource 만 1d 행 −0.174 를 냈다(10-16 실측). combined 행을 명시하고, combined 가 없는 심볼만
+    아무 인터벌 최신 행으로 대신한다(`mcps/tools/trust_layer.py` explain_decision 과 같은 규칙).
+    combined_first=False = 종전 조회(내부 입력 동결용).
+    """
     from oneqaz_trading_mcp.config import get_signal_db_path
     db_path = get_signal_db_path(market_id, symbol)
     if not db_path:  # [2026-07-03] PG 논리 키 — 파일 존재 검사 제거
@@ -210,9 +221,15 @@ def _load_internal_symbol_snapshot(market_id: str, symbol: str) -> Dict[str, Any
     if not conn:
         return {}
     try:
-        rows = _fetch_rows(conn, """
-            SELECT * FROM signals ORDER BY timestamp DESC LIMIT 1
-        """)
+        rows = []
+        if combined_first:
+            rows = _fetch_rows(conn, """
+                SELECT * FROM signals WHERE interval = 'combined' ORDER BY timestamp DESC LIMIT 1
+            """)
+        if not rows:
+            rows = _fetch_rows(conn, """
+                SELECT * FROM signals ORDER BY timestamp DESC LIMIT 1
+            """)
         return rows[0] if rows else {}
     finally:
         # [2026-04-21] PG 풀 반환 필수. close 누락 시 max=20 풀 고갈 → unified hang.
@@ -222,8 +239,78 @@ def _load_internal_symbol_snapshot(market_id: str, symbol: str) -> Dict[str, Any
             pass
 
 
-def _load_external_symbol_snapshot(market_id: str, symbol: str) -> Dict[str, Any]:
-    """외부 컨텍스트 데이터: 해당 심볼의 뉴스/이벤트/펀더멘탈"""
+_UNIFIED_NEWS_LIMIT = 5
+
+
+def _canonical_symbol_snapshot(conn: object, market_id: str, sym: str) -> Dict[str, Any]:
+    """[2026-10-18 카나리 후속 F3 · 엔티티 제안 §8 #3] 수리본 — 종목 뉴스는 정식 조회 함수(엔티티 tool 과 같은
+    `mcps.entity.sources.symbol_news`)의 direct 기사를 앞에, 그 수가 모자라면 시장 범위 기사를 `scope:"market_wide"`
+    로 표시해 뒤에 붙인다. 종전엔 종목 기사와 시장 전역 기사를 최신순 5건으로 섞어(005930 = 무관 전역 기사 5건,
+    KRX 수급 기사 0건) 표시도 없었다. 예정 일정은 미래만, 펀더멘털은 이 시장 행만(005930 이 coin_market 에도 있다).
+    """
+    from oneqaz_trading_mcp.resources.external_context import (
+        _ENTITY_MARKET, _NEWS_MARKETS, _norm_market_id, IMPACT_LEVEL_BASIS, SYMBOL_NEWS_DAYS, SYMBOL_NEWS_BASIS,
+    )
+    mkt = _norm_market_id(market_id)
+    result: Dict[str, Any] = {"impact_level_basis": IMPACT_LEVEL_BASIS}
+    if _table_exists(conn, "news_events"):
+        news: List[Dict[str, Any]] = []
+        total = 0
+        if mkt in _ENTITY_MARKET:
+            from oneqaz_trading_mcp.entity.sources import market_news, symbol_news
+            got = symbol_news(_ENTITY_MARKET[mkt], sym, SYMBOL_NEWS_DAYS, _UNIFIED_NEWS_LIMIT)
+            total = int(got.get("total") or 0)
+            for r in got.get("rows") or []:
+                news.append({**dict(r), "scope": "direct"})
+            if len(news) < _UNIFIED_NEWS_LIMIT:
+                wide = market_news(_ENTITY_MARKET[mkt], 24, _UNIFIED_NEWS_LIMIT - len(news))
+                seen = {n.get("id") for n in news}
+                for r in wide.get("rows") or []:
+                    if r.get("id") not in seen:
+                        news.append({**dict(r), "scope": "market_wide"})
+        ids = [n.get("id") for n in news if n.get("id")]
+        if ids:
+            # 정식 함수는 판정 열만 준다 — external_trigger 가 쓰는 감성 열은 같은 id 로 덧붙인다(규칙은 한 곳)
+            extra = {e["id"]: e for e in _fetch_rows(
+                conn,
+                "SELECT id, sentiment_score, sentiment_confidence, sentiment_model, risk_flags "
+                "FROM news_events WHERE id = ANY(?)",
+                (ids,),
+            )}
+            for n in news:
+                for k, v in (extra.get(n.get("id")) or {}).items():
+                    n.setdefault(k, v)
+        result["news"] = news
+        result["news_direct_total"] = total
+        result["news_basis"] = (SYMBOL_NEWS_BASIS + "; scope=market_wide items are this market's latest news "
+                                "(last 24h), not tagged with the symbol")
+    if _table_exists(conn, "scheduled_events"):
+        result["events"] = _fetch_rows(conn, """
+            SELECT title, expected_impact, scheduled_at, status
+            FROM scheduled_events
+            WHERE (UPPER(symbol) = ? OR symbol = 'GLOBAL') AND status = 'upcoming'
+              AND scheduled_at >= NOW()
+            ORDER BY scheduled_at ASC LIMIT 3
+        """, (sym,))
+    if _table_exists(conn, "fundamentals"):
+        rows = _fetch_rows(conn, """
+            SELECT symbol, market_cap, per, pbr, roe, sector, industry
+            FROM fundamentals WHERE market_id = ? AND UPPER(symbol) = ?
+            ORDER BY (symbol = ?) DESC, updated_at DESC LIMIT 1
+        """, (mkt, sym, sym))
+        f = rows[0] if rows else {}
+        f.pop("symbol", None)
+        result["fundamentals"] = f
+    if mkt not in _NEWS_MARKETS:
+        result.setdefault("news", [])
+    return result
+
+
+def _load_external_symbol_snapshot(market_id: str, symbol: str, canonical: bool = True) -> Dict[str, Any]:
+    """외부 컨텍스트 데이터: 해당 심볼의 뉴스/이벤트/펀더멘탈.
+
+    canonical=False = 종전 조회(내부 입력 동결용 — `external_context.INTERNAL_INPUT_FREEZE`).
+    """
     db_path = get_external_db_path(market_id)
     conn = _safe_connect(db_path)
     if not conn:
@@ -231,6 +318,8 @@ def _load_external_symbol_snapshot(market_id: str, symbol: str) -> Dict[str, Any
     try:
         result = {}
         sym = symbol.upper()
+        if canonical:
+            return _canonical_symbol_snapshot(conn, market_id, sym)
         if _table_exists(conn, "news_events"):
             # [2026-10-13] 전역 뉴스는 이 시장 범위(target_markets)에 든 것만 — 종전 `OR symbol='GLOBAL'` 은
             #   다른 시장으로 분배된 뉴스까지 전부 붙였다(BTC 컨텍스트에 국내 금리 기사). 표식 symbol 은
@@ -279,10 +368,10 @@ def _load_external_symbol_snapshot(market_id: str, symbol: str) -> Dict[str, Any
             pass
 
 
-def _merge_symbol_context(market_id: str, symbol: str) -> Dict[str, Any]:
-    """심볼 단위 내부+외부 병합"""
-    internal = _load_internal_symbol_snapshot(market_id, symbol)
-    external = _load_external_symbol_snapshot(market_id, symbol)
+def _merge_symbol_context(market_id: str, symbol: str, fixed: bool = True) -> Dict[str, Any]:
+    """심볼 단위 내부+외부 병합. fixed=False = 종전 조회(내부 입력 동결용)."""
+    internal = _load_internal_symbol_snapshot(market_id, symbol, combined_first=fixed)
+    external = _load_external_symbol_snapshot(market_id, symbol, canonical=fixed)
 
     volatility_spike = False
     if internal:
@@ -482,6 +571,17 @@ def _load_market_external_summary(market_id: str) -> Dict[str, Any]:
                 limit=5, extra_where="AND status = 'upcoming'",
             )
             result["upcoming_events"] = rows
+            # [2026-10-28 카나리 J-02 · KD3] 외부 주체 = 매크로 7일 우선 + 기업 별도 쿼터(내부 입력은 위 5건 그대로)
+            from oneqaz_trading_mcp.resources.external_context import (
+                SCHEDULED_EVENTS_BY_TYPE_ORDER as _ord, _scheduled_rows as _sr,
+                split_events_by_type as _sbt, split_scheduled_events as _sse,
+            )
+            _fut, _ = _sse(_sr(conn, _scope if _scope in _nm else None,
+                               "title, expected_impact, scheduled_at, symbol, source, status",
+                               extra_where="AND status = 'upcoming'"))
+            _ext_rows, _by_type = _sbt(_fut, corporate_cap=5, macro_cap=10)
+            result["_external"] = {**(result.get("_external") or {}), "upcoming_events": _ext_rows,
+                                   "upcoming_events_by_type": _by_type, "upcoming_events_order": _ord}
 
         if _table_exists(conn, "market_metrics"):
             rows = _fetch_rows(conn, """
@@ -1181,6 +1281,16 @@ def _finalize_full_unified_context(
         "dominant_interpretation": cross_market.get("dominant_interpretation"),
         "_llm_summary": llm_summary,
     }
+    # [2026-10-18 카나리 후속 P5] regime_flow 의 '[레짐 전환 예측] 확률=X%' 는 과거 전환 건수 중 비중(상위 5개 기준)이지
+    #   확률 예측이 아니다. 외부에만 정확한 이름으로 낸다 — 이 문자열은 시장 에이전트 입력이라 10-20 판정 동결 중 내부는 그대로.
+    # [2026-10-21 카나리 T-03 · S8] '[크로스마켓 레짐 상관]' 줄은 품질 게이트가 보류하는 correlation_score(포화 1.0)·
+    #   부풀려진 count 를 문장으로 실어 게이트를 우회했다("상관=1.00, 관측=775회") — 외부에선 보류 문장으로 바꾼다.
+    if isinstance(regime_flow, str) and ("확률=" in regime_flow or "[크로스마켓 레짐 상관]" in regime_flow):
+        ext_flow = regime_flow.replace("[레짐 전환 예측]", "[과거 레짐 전환 빈도]").replace("(확률=", "(과거 전환 중 비중=")
+        ext_flow = _re_cross.sub(
+            "[크로스마켓 레짐 상관] 보류 — 상관 점수가 1.0 에 포화돼 공개하지 않는다"
+            "(get_cross_market_correlation 의 gaps·correlations_withheld 참조).", ext_flow)
+        data["_external"] = {"regime_flow": ext_flow}
     data["component_ttls"] = {
         "internal_status": {"source": f"market://{market_id}/status", "ttl_seconds": 60},
         "external_summary": {"source": f"market://{market_id}/external/summary", "ttl_seconds": 60},
@@ -1245,16 +1355,41 @@ def _build_full_unified_context(market_id: str) -> Dict[str, Any]:
 # ─── Resource 등록 ────────────────────────────────────────────────────────
 
 def _ai_summary_unified(data: dict) -> str:
+    # [2026-10-18 첫접촉 커밋 2 몫] 종전엔 생산되지 않는 키(market_internal_summary·market_regime·active_positions)를
+    #   읽어 실제 포지션 212개를 "포지션 0개" 로 요약했다. 실제 키 = level_1_2.internal.{regime, positions_count, avg_pnl}
+    #   (`_load_market_internal_summary`).
     l12 = data.get("level_1_2", {})
-    internal = l12.get("market_internal_summary", {})
-    regime = internal.get("market_regime", "unknown")
-    pos_count = internal.get("active_positions", 0)
-    avg_pnl = internal.get("avg_pnl", 0)
+    internal = l12.get("internal", {}) if isinstance(l12.get("internal"), dict) else {}
+    regime = internal.get("regime") or "unknown"
+    pos_count = internal.get("positions_count")
+    avg_pnl = internal.get("avg_pnl")
+    if internal.get("error") or pos_count is None:
+        pos_part = "포지션 집계 불가"
+    else:
+        pos_part = f"모의 포지션 {pos_count}개(avg {float(avg_pnl or 0):.1f}%)"
     alert = data.get("alert_level", "normal")
     patterns = data.get("active_cross_patterns", 0)
     interp = data.get("dominant_interpretation", "")
     market_id = data.get("market_id", "")
-    return f"{market_id} 통합: 레짐={regime}, 포지션 {pos_count}개(avg {avg_pnl:.1f}%), 알림={alert}, 교차패턴 {patterns}개. {interp}"
+    return f"{market_id} 통합: 레짐={regime}, {pos_part}, 알림={alert}, 교차패턴 {patterns}개. {interp}"
+
+
+def _ai_summary_unified_symbol(data: dict) -> str:
+    internal = data.get("internal") or {}
+    ext = data.get("external") or {}
+    score = internal.get("signal_score")
+    iv = internal.get("interval")
+    score_part = f"signal_score {float(score):+.3f} ({iv})" if isinstance(score, (int, float)) else "시그널 행 없음"
+    news = ext.get("news") or []
+    direct = sum(1 for n in news if n.get("scope") == "direct")
+    return (f"{data.get('symbol', '')} 통합: {score_part}, 종목 뉴스 {direct}건 + 시장 범위 {len(news) - direct}건, "
+            f"상관 유형 {data.get('correlation_type', 'none')}.")
+
+
+def _ai_summary_cross_market(data: dict) -> str:
+    return (f"교차시장 사전정의 패턴 {data.get('active_count', 0)}개 활성"
+            f"{' — ' + str(data.get('dominant_interpretation')) if data.get('dominant_interpretation') else ''}. "
+            "패턴은 고정 규칙 기반이며 통계 검증된 연결이 아니다.")
 
 
 def register_unified_context_resources(mcp, cache):
@@ -1262,7 +1397,7 @@ def register_unified_context_resources(mcp, cache):
 
     @mcp.resource("market://{market_id}/unified")
     async def get_unified_context(market_id: str) -> Dict[str, Any]:
-        """[역할] 시장 단위 통합 컨텍스트(내부 기술분석 + 외부 뉴스/이벤트 + 교차시장). [호출 시점] 하나의 호출로 시장 전체 맥락 파악 시. 개별 Resource 3-4개 대체. [선행 조건] 없음. 정밀 분석 필요 시 개별 resource 직접 호출이 캐시 효율적. [후속 추천] market://{market_id}/unified/symbol/{symbol}, get_signals. [주의] TTL=120초. 내부 여러 DB 조회로 응답 느릴 수 있음. component_ttls 참고.
+        """[역할] 시장 단위 통합 컨텍스트(내부 기술분석 + 외부 뉴스/이벤트 + 교차시장). [호출 시점] 하나의 호출로 시장 전체 맥락 파악 시. 개별 Resource 3-4개 대체. [선행 조건] 없음. 정밀 분석 필요 시 개별 resource 직접 호출이 캐시 효율적. [후속 단계] market://{market_id}/unified/symbol/{symbol}, get_signals. [주의] TTL=120초. 내부 여러 DB 조회로 응답 느릴 수 있음. component_ttls 참고.
         [출력 스키마] ai_summary 래핑. full_data: market_id(str), internal{regime,positions_count,avg_pnl}, external{recent_news[],high_impact_news_count,upcoming_events[]}, alert_level(str:normal|elevated|high), feature_gate{...}, _contract{...}, _llm_summary(str)."""
         cache_key = f"unified_context_{market_id}"
         cached = cache.get(cache_key, ttl=CACHE_TTL_UNIFIED)
@@ -1278,7 +1413,7 @@ def register_unified_context_resources(mcp, cache):
 
     @mcp.resource("market://unified/cross-market")
     async def get_cross_market_correlations() -> Dict[str, Any]:
-        """[역할] 교차시장 상관관계(금-BTC, 국채-주식, 달러-신흥시장 등 패턴 감지). [호출 시점] 시장간 상관관계/디커플링 분석 시. [선행 조건] market://global/summary 권장. [후속 추천] market://derived/cross-decoupling, market://all/summary. [주의] TTL=120초. 사전 정의된 패턴 기반.
+        """[역할] 교차시장 상관관계(금-BTC, 국채-주식, 달러-신흥시장 등 패턴 감지). [호출 시점] 시장간 상관관계/디커플링 분석 시. [선행 조건] market://global/summary 을(를) 먼저 보면 좋다(선택). [후속 단계] market://derived/cross-decoupling, market://all/summary. [주의] TTL=120초. 사전 정의된 패턴 기반.
         [출력 스키마] _contract 포함. directions{symbol→{direction,regime,category}}, correlations[{pattern_name,interpretation,score,active}], active_count(int), dominant_interpretation(str|null), global_regime{overall_regime,overall_score}, market_structure{market_id→{overall_regime,groups{...}}}, _llm_summary(str)."""
         cache_key = "cross_market_correlations"
         cached = cache.get(cache_key, ttl=CACHE_TTL_UNIFIED)
@@ -1307,43 +1442,61 @@ def register_unified_context_resources(mcp, cache):
             resource_type="cross_market_context",
             explanation=explanation,
         )
+        # [2026-10-18] 금지항목 5 — 종전 envelope 부재. 평면 envelope(데이터 최상위 유지): REST data_api ·
+        #   ReactAgent tool 이 최상위 directions·correlations 를 읽는다.
+        if not data.get("error"):
+            from oneqaz_trading_mcp.resources.external_context import _flat_envelope
+            data = _flat_envelope(data, "cross_market_context", _ai_summary_cross_market)
         cache.set(cache_key, data)
         return to_resource_text(data)
 
     @mcp.resource("market://{market_id}/unified/symbol/{symbol}")
     async def get_unified_symbol_context(market_id: str, symbol: str) -> Dict[str, Any]:
-        """[역할] 종목 단위 통합 컨텍스트(기술분석 + 외부 뉴스/이벤트). [호출 시점] 특정 종목의 내부+외부 맥락을 한번에 파악 시. [선행 조건] market://{market_id}/unified 후 drill-down 권장. [후속 추천] get_role_analysis, get_position_detail. [주의] 종목별 외부 데이터 없을 수 있음.
+        """[역할] 종목 단위 통합 컨텍스트(기술분석 + 외부 뉴스/이벤트). [호출 시점] 특정 종목의 내부+외부 맥락을 한번에 파악 시. [선행 조건] market://{market_id}/unified 다음 단계(drill-down). [후속 단계] explain_decision(market_id, symbol, include=["roles"]). [주의] 종목별 외부 데이터 없을 수 있음.
         [출력 스키마] _contract 포함. symbol(str), internal{signal_score,confidence,action,rsi,macd}, external{news[],events[],fundamentals{}}, volatility_spike(bool), external_trigger(bool), correlation_type(str:none|internal_trigger|external_trigger|both_active), _llm_summary(str)."""
         cache_key = f"unified_symbol_{market_id}_{symbol}"
         cached = cache.get(cache_key, ttl=CACHE_TTL_UNIFIED)
         if cached:
             return to_resource_text(cached)
-        raw = await asyncio.to_thread(_merge_symbol_context, market_id, symbol)
-        explanation = build_resource_explanation(
-            market=market_id,
-            symbol=symbol,
-            entity_type="symbol",
-            explanation_type="mcp_unified_symbol_context",
-            as_of_time=datetime.now(timezone.utc).isoformat(),
-            headline=f"{symbol} unified symbol context",
-            why_text=raw.get("_llm_summary") or f"{symbol} symbol context available",
-            bullet_points=[
-                f"correlation_type={raw.get('correlation_type', 'none')}",
-                f"external_trigger={raw.get('external_trigger', False)}",
-                f"volatility_spike={raw.get('volatility_spike', False)}",
-            ],
-            market_context_refs={
-                "correlation_type": raw.get("correlation_type", "none"),
-                "external_trigger": raw.get("external_trigger", False),
-                "volatility_spike": raw.get("volatility_spike", False),
-            },
-            note="derived from unified symbol MCP resource",
-        )
-        data = with_explanation_contract(
-            raw,
-            resource_type="unified_symbol_context",
-            explanation=explanation,
-        )
+        from oneqaz_trading_mcp.resources.external_context import INTERNAL_INPUT_FREEZE, _flat_envelope
+
+        def _with_contract(raw: Dict[str, Any]) -> Dict[str, Any]:
+            explanation = build_resource_explanation(
+                market=market_id,
+                symbol=symbol,
+                entity_type="symbol",
+                explanation_type="mcp_unified_symbol_context",
+                as_of_time=datetime.now(timezone.utc).isoformat(),
+                headline=f"{symbol} unified symbol context",
+                why_text=raw.get("_llm_summary") or f"{symbol} symbol context available",
+                bullet_points=[
+                    f"correlation_type={raw.get('correlation_type', 'none')}",
+                    f"external_trigger={raw.get('external_trigger', False)}",
+                    f"volatility_spike={raw.get('volatility_spike', False)}",
+                ],
+                market_context_refs={
+                    "correlation_type": raw.get("correlation_type", "none"),
+                    "external_trigger": raw.get("external_trigger", False),
+                    "volatility_spike": raw.get("volatility_spike", False),
+                },
+                note="derived from unified symbol MCP resource",
+            )
+            return with_explanation_contract(raw, resource_type="unified_symbol_context", explanation=explanation)
+
+        fixed = _with_contract(await asyncio.to_thread(_merge_symbol_context, market_id, symbol))
+        data, ext_summary = fixed, None
+        # [2026-10-18] 내부 입력 동결(`external_context.INTERNAL_INPUT_FREEZE`) — 이 resource 는 ReactAgent tool 이
+        #   읽는다(토론 → 매수 임계 캡 경로). 동결 중엔 내부 = 종전 조회, 외부 = 수리본(_external 치환).
+        if INTERNAL_INPUT_FREEZE:
+            legacy = _with_contract(await asyncio.to_thread(_merge_symbol_context, market_id, symbol, False))
+            legacy["_external"] = {k: fixed[k] for k in
+                                   ("internal", "external", "volatility_spike", "external_trigger",
+                                    "correlation_type", "_contract") if k in fixed}
+            data, ext_summary = legacy, _ai_summary_unified_symbol(fixed)
+        # [2026-10-18] 금지항목 5 — 종전 envelope 부재. 평면 envelope(최상위 internal·external 유지)
+        data = _flat_envelope(data, "unified_symbol_context", _ai_summary_unified_symbol)
+        if ext_summary and isinstance(data.get("_external"), dict):
+            data["_external"].update({"ai_summary": ext_summary, "summary_for_user": ext_summary})
         cache.set(cache_key, data)
         return to_resource_text(data)
 

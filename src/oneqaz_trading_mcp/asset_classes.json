@@ -1,0 +1,10 @@
+{
+  "_doc": "MCP 순위·목록 노출용 자산 유형 명시 목록 (2026-10-19 카나리 후속 M-01, 사용자 승인 Q2). 변동성으로 추정하지 않는다 — 목록에 있는 심볼만 해당한다. 갱신 시 updated 와 근거를 함께 고칠 것. 엔진(시그널·매매)은 이 파일을 읽지 않는다.",
+  "updated": "2026-10-19",
+  "source": "manual — 발행사 공시 기준 법정화폐 1:1 연동(stablecoin_fiat) / 실물 금 담보(commodity_backed). FRAX 는 symbol_master 이름 'Frax (prev. FXS)' = 거버넌스 토큰 개명분이라 제외(사용자 결정 10-19).",
+  "crypto": {
+    "stablecoin_fiat": ["USDT", "USDC", "USD1", "USDE", "PYUSD", "USDS", "RLUSD", "EURC", "USDG"],
+    "commodity_backed": ["PAXG", "XAUT"]
+  },
+  "ranking_excluded_classes": ["stablecoin_fiat"]
+}

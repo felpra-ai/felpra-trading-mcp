@@ -30,6 +30,7 @@ from oneqaz_trading_mcp.resources.resource_response import (
     mcp_error,
     MCPErrorCode,
     MCPErrorAction,
+    wrap_flat,
     wrap_with_ai_summary,
 )
 
@@ -47,10 +48,17 @@ def _ai_summary_regime(data: dict) -> str:
     score = overall.get("score", 0)
     cats = data.get("categories", {})
     cat_parts = [f"{k}={v.get('regime_dominant', '?')}" for k, v in list(cats.items())[:4]]
-    mtf = data.get("mtf_summary", {})
-    aligned = mtf.get("aligned_count", 0)
-    misaligned = mtf.get("misaligned_count", 0)
+    aligned, misaligned = _mtf_counts(data)
     return f"글로벌 레짐: {regime}(점수 {score:.2f}). 카테고리: {', '.join(cat_parts)}. MTF 일치/불일치: {aligned}/{misaligned}."
+
+
+def _mtf_counts(data: dict) -> tuple:
+    """[2026-10-18 첫접촉] 분석기 산출 키는 aligned_symbols/misaligned_symbols 다(market/global_regime/analyzer.py).
+    종전 요약은 aligned_count/misaligned_count 를 읽어 항상 0/0 이었다."""
+    mtf = data.get("mtf_summary", {}) or {}
+    aligned = mtf.get("aligned_symbols", mtf.get("aligned_count", 0)) or 0
+    misaligned = mtf.get("misaligned_symbols", mtf.get("misaligned_count", 0)) or 0
+    return aligned, misaligned
 
 
 def _user_summary_regime(data: dict) -> str:
@@ -67,9 +75,7 @@ def _user_summary_regime(data: dict) -> str:
         "risk_on": "위험선호",
         "risk_off": "위험회피",
     }.get(str(regime).lower(), str(regime))
-    mtf = data.get("mtf_summary", {})
-    aligned = mtf.get("aligned_count", 0)
-    misaligned = mtf.get("misaligned_count", 0)
+    aligned, misaligned = _mtf_counts(data)
     total = aligned + misaligned
     align_msg = ""
     if total > 0:
@@ -77,9 +83,22 @@ def _user_summary_regime(data: dict) -> str:
         align_msg = f" 다중 시간대 신호 일치도는 {pct}%입니다."
     return f"현재 글로벌 시장은 '{regime_label}' 국면입니다.{align_msg}"
 
+def _ai_summary_category(data: dict) -> str:
+    by_symbol = data.get("by_symbol") or {}
+    return (f"{data.get('category', '?')} 카테고리: 심볼 {len(by_symbol)}개, "
+            f"분석 행 {data.get('total_rows', 0)}개(심볼별 레짐·심리 라벨).")
+
+
 # ---------------------------------------------------------------------------
 # 데이터 로더 함수
 # ---------------------------------------------------------------------------
+
+CATEGORY_FIELDS_INTERPRETATION = (
+    "categories[*].regime_dominant = unweighted mode of the latest symbol x interval regime labels; "
+    "regime_dominant_share = {count, total} of that mode (e.g. 6/20 means a plurality, not a consensus). "
+    "regime_avg = interval-weighted mean regime stage. The two can disagree; neither is a forecast."
+)
+
 
 def _load_global_regime_summary() -> Dict[str, Any]:
     """global_regime_summary.json 로드"""
@@ -97,6 +116,13 @@ def _load_global_regime_summary() -> Dict[str, Any]:
 
         # LLM을 위한 요약 텍스트 추가
         data["_llm_summary"] = _generate_regime_summary_text(data)
+        # [2026-10-18 카나리 후속 CF11] 최빈 라벨의 몫(analyzer 산출)과 두 집계의 정의는 외부 전용 — 이 resource 는
+        #   글로벌 에이전트 입력이라 10-20 판정 동결 중 내부 모양을 바꾸지 않는다. 값이 아직 없으면(analyzer 를 실은
+        #   레짐 루프 재기동 전) 키를 만들지 않는다.
+        for info in (data.get("categories") or {}).values():
+            if isinstance(info, dict) and "regime_dominant_share" in info:
+                info["_external"] = {"regime_dominant_share": info.pop("regime_dominant_share")}
+        data["_external"] = {"category_fields_interpretation": CATEGORY_FIELDS_INTERPRETATION}
         return data
 
     except Exception as e:
@@ -377,7 +403,7 @@ def register_global_regime_resources(mcp, cache):
         [역할] 원자재/국채/외환 등 전체 매크로 레짐 요약.
         [호출 시점] 시장 전체 방향성 파악 시 첫 번째로 호출.
         [선행 조건] 없음 (최상위 Resource).
-        [후속 추천] market://global/category/{category}, market://{market_id}/unified.
+        [후속 단계] market://global/category/{category}, market://{market_id}/unified.
         [주의] 캐시 TTL=300초.
         [출력 스키마] ai_summary 래핑. full_data: overall{regime,score}, categories{id→{regime_dominant,sentiment_avg,symbols}}, mtf_summary{aligned_symbols,misaligned_symbols}, _llm_summary(str).
         """
@@ -411,8 +437,8 @@ def register_global_regime_resources(mcp, cache):
         """
         [역할] 특정 매크로 카테고리(bonds/forex/vix 등)의 심볼별 레짐/심리/방향.
         [호출 시점] global/summary에서 특정 카테고리 주목 시 drill-down.
-        [선행 조건] market://global/summary 권장.
-        [후속 추천] market://derived/cross-decoupling.
+        [선행 조건] market://global/summary 을(를) 먼저 보면 좋다(선택).
+        [후속 단계] market://derived/cross-decoupling.
         [주의] category=bonds,commodities,forex,vix,credit,liquidity,inflation + 구조 3종(us_structure,kr_structure,coin_structure). TTL=300초.
         [출력 스키마] category(str), total_rows(int), by_symbol{symbol→[{regime_label,sentiment_label,integrated_direction,volatility_level,risk_level,regime_confidence}]}, _llm_summary(str).
 
@@ -439,27 +465,32 @@ def register_global_regime_resources(mcp, cache):
                 action_value="30",
             )
             return to_resource_text(data)
+        # [2026-10-18 첫접촉 §2-5] 금지항목 5 envelope — 대시보드가 최상위 by_symbol 을 읽으므로 평면.
+        data = wrap_flat(data, "global_category", _ai_summary_category)
         cache.set(cache_key, data)
         return to_resource_text(data)
 
     @mcp.resource("market://global/categories")
     def list_categories() -> Dict[str, Any]:
         """
-        [역할] 사용 가능한 매크로 카테고리 목록과 DB 존재 여부.
+        [역할] 사용 가능한 매크로 카테고리 목록.
         [호출 시점] 카테고리 확인 시.
         [선행 조건] 없음.
-        [후속 추천] market://global/category/{category}.
-        [주의] DB 존재 여부만 확인.
-        [출력 스키마] categories[{id(str),db_path(str),exists(bool)}].
+        [후속 단계] market://global/category/{category}.
+        [주의] exists 는 레거시 SQLite 백업 파일의 존재 여부일 뿐 PG 데이터 유무가 아니다(Wave I 이후 실데이터는
+            PG market_global) — 그래서 외부 응답에서는 뺀다(2026-11-02 노출 표면 P0, 첫접촉 진단 10-15 §6).
+            내부 소비자(api/mcp_client.py)는 종전 모양 그대로 받는다.
+        [출력 스키마] categories[{id(str),exists(bool — 내부 주체만)}].
         """
-        return to_resource_text({
+        return to_resource_text(wrap_flat({
             "categories": [
                 {
                     "id": cat,
                     "exists": db_path.exists(),
+                    "_external": {"exists": None},
                 }
                 for cat, db_path in ANALYSIS_DB_PATHS.items()
             ]
-        })
+        }, "global_categories", lambda d: f"매크로 카테고리 {len(d.get('categories') or [])}종 목록."))
 
     logger.info("  📊 Global Regime resources registered")

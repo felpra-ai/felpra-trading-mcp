@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Optional
@@ -38,6 +39,8 @@ try:
     from oneqaz_trading_mcp.schemas import RoleAnalysisEnvelope, SignalDetailEnvelope, SignalsEnvelope
 except ImportError:  # pragma: no cover
     SignalsEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
+
+from oneqaz_trading_mcp.compliance import to_bias as _to_bias  # noqa: E402 — 첫접촉 D1 bias(±0.1)
 
 logger = logging.getLogger("MarketMCP")
 
@@ -70,12 +73,13 @@ def _ai_summary_signals(data: dict) -> str:
             f"{sym} ({market_id}) latest as of {_kst_hm(head.get('timestamp'))}: "
             f"{'; '.join(_latest_parts(latest, False))} | history rows "
             f"(last {(data.get('filters') or {}).get('hours_back', 24)}h, all intervals): "
-            f"{stats.get('total', 0)} — buy {stats.get('buy_count', 0)} / sell {stats.get('sell_count', 0)} / "
-            f"hold {stats.get('hold_count', 0)} (history counts, not the current call)"
+            f"{stats.get('total', 0)} — bias positive {stats.get('positive_count', 0)} / neutral "
+            f"{stats.get('neutral_count', 0)} / negative {stats.get('negative_count', 0)} (history counts, not the current call)"
         )
+    # [2026-10-18 첫접촉 D1·CF6] 요약은 점수 부호 bias(±0.1, 판정 원장 규칙)로 — 엔진 행동 라벨은 쓰지 않는다.
     return (
-        f"{market_id} 시그널 {stats.get('total', 0)}건 — "
-        f"buy {stats.get('buy_count', 0)} / sell {stats.get('sell_count', 0)} / hold {stats.get('hold_count', 0)}, "
+        f"{market_id} 시그널 {stats.get('total', 0)}건 — bias positive {stats.get('positive_count', 0)} / "
+        f"neutral {stats.get('neutral_count', 0)} / negative {stats.get('negative_count', 0)}, "
         f"avg score {stats.get('avg_score', 0):.2f}"
     )
 
@@ -91,12 +95,12 @@ def _user_summary_signals(data: dict) -> str:
         return _symbol_latest_summary_ko(sym, latest, stats, data.get("filters") or {})
     if total == 0:
         return f"{label} 시장에 조건에 맞는 시그널이 없습니다."
-    buy = stats.get("buy_count", 0)
-    sell = stats.get("sell_count", 0)
-    # [2026-10-07 ANS-002] 이 수치는 최근 N시간 이력 행 집계다 — '지금 매수 N건' 으로 읽히지 않게 표기.
+    pos = stats.get("positive_count", 0)
+    neg = stats.get("negative_count", 0)
+    # [2026-10-07 ANS-002] 이 수치는 최근 N시간 이력 행 집계다 — 현재 판정으로 읽히지 않게 표기.
     return (
         f"{label} 시장 최근 {(data.get('filters') or {}).get('hours_back', 24)}시간 시그널 이력 "
-        f"{total}행 중 매수 {buy}·매도 {sell} (종목·인터벌별 행을 센 이력 집계, 현재 판정 아님)."
+        f"{total}행 중 점수 양(+) {pos}·음(−) {neg} (±0.1 기준, 종목·인터벌별 행을 센 이력 집계, 현재 판정 아님)."
     )
 
 
@@ -104,7 +108,7 @@ def _user_summary_signals(data: dict) -> str:
 # 종전 요약은 BTC 를 조회해도 종목명 없이 "50개의 시그널, 매수 5건" 이었는데, 50행은
 # 5 interval × 10 스냅샷 이력이고 매수 5건은 2시간 전 combined 행이었다(13:00 기준 전 인터벌 hold).
 # "사도 돼?" 질문이 가장 먼저 닿는 경로라 오독 비용이 가장 크다.
-_ACTION_KO = {"buy": "매수", "sell": "매도", "hold": "관망"}
+_BIAS_KO = {"positive": "양(+)", "neutral": "중립", "negative": "음(−)"}
 
 
 def _kst_hm(ts) -> str:
@@ -116,13 +120,11 @@ def _kst_hm(ts) -> str:
 
 def _latest_parts(latest: dict, ko: bool) -> List[str]:
     parts = []
+    from oneqaz_trading_mcp.compliance import to_bias
     for iv, v in latest.items():
-        act = v.get("action") or "?"
-        label = _ACTION_KO.get(act, act) if ko else act
-        if iv == "combined":
-            parts.append(f"combined {label}({(v.get('signal_score') or 0):+.2f})")
-        else:
-            parts.append(f"{iv} {label}")
+        b = to_bias(v.get("signal_score")) or "?"
+        label = _BIAS_KO.get(b, b) if ko else b
+        parts.append(f"{iv} {label}({(v.get('signal_score') or 0):+.2f})")
     return parts
 
 
@@ -131,7 +133,7 @@ def _symbol_latest_summary_ko(sym: str, latest: dict, stats: dict, filters: dict
     hours = filters.get("hours_back", 24)
     total = stats.get("total", 0)
     hist = (
-        f"최근 {hours}시간 이력 {total}행 중 매수 {stats.get('buy_count', 0)}·매도 {stats.get('sell_count', 0)}"
+        f"최근 {hours}시간 이력 {total}행 중 점수 양(+) {stats.get('positive_count', 0)}·음(−) {stats.get('negative_count', 0)}"
         if total else f"최근 {hours}시간 신호 이력 없음"
     )
     return (
@@ -144,31 +146,56 @@ def _ai_summary_signal_detail(data: dict) -> str:
     sym = data.get("symbol", "?")
     sig = data.get("latest_signal", {}) or {}
     score = sig.get("signal_score") or 0
-    return f"{sym} 최신 시그널 — action={sig.get('action', '?')}, score={score:.2f}, interval={data.get('interval', '?')}"
+    from oneqaz_trading_mcp.compliance import to_bias
+    return f"{sym} 최신 시그널 — score={score:+.2f} (bias {to_bias(score) or '?'}), interval={data.get('interval', '?')}"
 
 
 def _user_summary_signal_detail(data: dict) -> str:
     sym = data.get("symbol", "?")
     sig = data.get("latest_signal", {}) or {}
-    action = sig.get("action", "?")
-    label_action = {"buy": "매수", "sell": "매도", "hold": "관망"}.get(action, action)
-    return f"{sym} 종목의 최신 시그널은 '{label_action}'입니다."
+    from oneqaz_trading_mcp.compliance import to_bias
+    score = sig.get("signal_score")
+    b = to_bias(score)
+    if b is None:
+        return f"{sym} 종목의 최신 시그널 점수가 없습니다."
+    return f"{sym} 종목의 최신 시그널 점수는 {float(score):+.2f}(±0.1 기준 {_BIAS_KO[b]})이며, 매매 판단이 아닙니다."
+
+
+# [2026-10-18 첫접촉 T1·카나리 CF8] 요약 문장은 채점되는 roles 의 점수(bias)로 만든다. hierarchy 의
+#   alignment_score 는 학습 품질 점수(비중심화)라 방향 판정이 아니다 — 출처를 붙여 숫자로만 싣는다.
+def _role_parts(data: dict, ko: bool) -> List[str]:
+    from oneqaz_trading_mcp.compliance import to_bias
+    parts = []
+    for role, v in (data.get("roles") or {}).items():
+        if not isinstance(v, dict) or v.get("signal_score") is None:
+            continue
+        b = to_bias(v.get("signal_score")) or "?"
+        lab = _BIAS_KO.get(b, b) if ko else b
+        parts.append(f"{role}({v.get('interval', '?')}) {float(v['signal_score']):+.2f} {lab}")
+    return parts
 
 
 def _ai_summary_role_analysis(data: dict) -> str:
     sym = data.get("symbol", "?")
+    parts = _role_parts(data, False)
     h = data.get("hierarchy", {}) or {}
-    align = h.get("alignment_score", 0) or 0
-    return f"{sym} 역할별 분석 — alignment={align:.2f} ({h.get('alignment_type', '?')}), 방향조합={h.get('position_key', '?')}"
+    align = h.get("alignment_score")
+    # [2026-10-23 ZD5] 종전 "learned quality score, not a direction call" 은 해석문(역할 방향 일치도)과 충돌했다
+    pos = h.get("overall_trend_position")
+    tail = (f" | hierarchy alignment_score {float(align):.2f} (agreement of role directions across timeframes - "
+            f"not strength, persistence or a trade basis; trend position {pos or 'n/a'})"
+            if align is not None else "")
+    if not parts:
+        return f"{sym} role analysis — no scored roles in the latest signals{tail}"
+    return f"{sym} role scores (bias at +/-0.1): " + "; ".join(parts) + tail
 
 
 def _user_summary_role_analysis(data: dict) -> str:
     sym = data.get("symbol", "?")
-    h = data.get("hierarchy", {}) or {}
-    a_type = h.get("alignment_type", "")
-    if not a_type:
-        return f"{sym} 종목의 멀티타임프레임 분석 결과가 아직 충분치 않습니다."
-    return f"{sym} 종목은 단기·중기·장기 시그널 정합도가 '{a_type}' 상태입니다."
+    parts = _role_parts(data, True)
+    if not parts:
+        return f"{sym} 종목의 역할별 최신 시그널 점수가 없습니다."
+    return f"{sym} 역할별 최신 점수(±0.1 기준 bias): " + " · ".join(parts) + " — 매매 판단이 아닙니다."
 
 
 # ---------------------------------------------------------------------------
@@ -191,8 +218,8 @@ def _safe_query(db_path: Path, query: str, params=()) -> list:
 # 실측 crypto/500행에서 88.5KB(고유값 1)를 차지했다. 행에는 불리언
 # reason_uncalibrated 만 두고 문장은 응답 최상위에 1회만 싣는다.
 _REASON_UNCALIBRATED_NOTE = (
-    "reason 내 승률/신뢰도는 전략 내부 미보정 값(소표본 가능)입니다 — "
-    "확률로 해석하지 마세요. 보정된 확률은 confidence_calibrated 를 사용."
+    "reason 내 승률/신뢰도 조각은 전략 내부 미보정 값(소표본 가능)이며 적중 가능성의 척도가 아닙니다. "
+    "실측값은 confidence_calibrated(같은 구간 과거 신호의 적중률)를 보세요."
 )
 
 # [2026-09-22 경량화] 응답 내 전 행이 같은 값을 갖는 필드는 common 으로 1회만
@@ -335,6 +362,7 @@ def _query_market_signals_pg(
     min_confidence: Optional[float],
     limit: int,
     hours_back: int,
+    window_end: Optional[int] = None,
 ):
     """시장 전체 최신 시그널 — PG market_{m}.signals 단일 통합 쿼리.
 
@@ -364,10 +392,15 @@ def _query_market_signals_pg(
             branch_ivs = list(_get_active_intervals(conn, schema, market_id))
             if "combined" not in branch_ivs:
                 branch_ivs.append("combined")
-        cutoff = int(_time.time()) - hours_back * 3600
+        end = int(window_end) if window_end else int(_time.time())
+        cutoff = end - hours_back * 3600
 
         extra_sql = ""
         extra_params: List[Any] = []
+        if window_end:
+            # [2026-10-19 카나리 M-02] 장 마감 확장 — 창을 마지막 세션에서 끝낸다
+            extra_sql += " AND timestamp <= ?"
+            extra_params.append(end)
         if action_filter:
             extra_sql += " AND action = ?"
             extra_params.append(action_filter.lower())
@@ -411,6 +444,78 @@ def _query_market_signals_pg(
     return rows
 
 
+# [2026-10-19 카나리 M-02] 장 마감 창 확장. kr·us 는 평상 주말에도 마지막 세션 마감부터 다음 개장까지
+#   65.5h(연휴 최대 113.6h — 진단 §3-2)라 기본 hours_back=24 이면 매주 약 41.5시간 빈 응답이었고,
+#   빈 응답의 안내는 "파이프라인이 도는지 확인" 이었다. 장이 닫혀 있고 창이 비면 마지막 세션에서 끝나는
+#   같은 길이의 창으로 다시 읽는다. 장중 빈 결과는 넓히지 않는다(그건 지연이다 — gaps stale).
+_LAST_TS_LOOKBACK_SEC = 14 * 86400  # 연휴 최대 공백(113.6h)의 약 3배 — 인덱스 범위 제한용 하한
+
+
+def _last_signal_ts(market_id: str, symbol: Optional[str]) -> Optional[int]:
+    """그 시장(또는 종목)의 마지막 시그널 시각(epoch 초). 없거나 실패면 None (경고 로그)."""
+    from oneqaz_trading_mcp.shared.db.compat import open_schema_connection
+    from oneqaz_trading_mcp.resources.signal_system import _MARKET_PG_SCHEMA
+
+    schema = _MARKET_PG_SCHEMA.get(market_id)
+    if not schema:
+        return None
+    lower = int(time.time()) - _LAST_TS_LOOKBACK_SEC
+    try:
+        conn = open_schema_connection(schema, readonly=True)
+        try:
+            if symbol:
+                row = conn.execute(
+                    "SELECT max(timestamp) AS ts FROM signals "
+                    "WHERE symbol = ? AND interval = 'combined' AND timestamp > ?",
+                    (symbol, lower),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT max(timestamp) AS ts FROM signals WHERE interval = 'combined' AND timestamp > ?",
+                    (lower,),
+                ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("last signal ts failed [%s/%s]", market_id, symbol, exc_info=True)
+        return None
+    ts = (row["ts"] if isinstance(row, dict) else row[0]) if row else None
+    return int(ts) if ts else None
+
+
+def _closed_window_meta(market_id: str, last_ts: Optional[int], hours_back: int,
+                        now: Optional[datetime] = None) -> Dict[str, Any]:
+    """get_signals 응답 meta — session_state·basis, 장 마감 확장이면 window_extended·last_session_date."""
+    from oneqaz_trading_mcp.entity.session import iso_utc, session_state
+    st = session_state(market_id, now)
+    meta: Dict[str, Any] = {
+        "session_state": st,
+        "basis": "last_session" if st == "closed" else "intraday",
+        # [2026-10-23 카나리 ZR-04] 데이터 시각 = 그 시장(종목)의 마지막 시그널 봉 시각(모르면 null)
+        "as_of": iso_utc(last_ts) if last_ts else None,
+        "requested_hours_back": hours_back,
+    }
+    if st != "closed" or not last_ts:
+        return meta
+    now_ts = (now or datetime.now(timezone.utc)).timestamp()
+    if last_ts >= now_ts - hours_back * 3600:
+        return meta  # 마지막 세션이 이미 요청 창 안 — 확장 불필요
+    tz = timezone(timedelta(hours=9))
+    if market_id == "us_stock":
+        from oneqaz_trading_mcp.entity.session import _us_eastern
+        tz = _us_eastern()
+    meta.update({
+        "window_extended": True,
+        "window_end_utc": iso_utc(last_ts),
+        "last_session_date": datetime.fromtimestamp(last_ts, tz).date().isoformat(),
+        "window_note": (
+            f"Market closed: no signals in the last {hours_back}h, so the window was moved to end at the "
+            f"last session's final signal (same {hours_back}h length)."
+        ),
+    })
+    return meta
+
+
 def _get_latest_signals(
     market_id: str,
     coin: Optional[str] = None,
@@ -451,6 +556,8 @@ def _get_latest_signals(
 
     try:
         all_signals = []
+        # [2026-10-19 카나리 M-02] 세션 메타 — 빈 결과 + 장 마감이면 마지막 세션으로 창을 넓힌다
+        window_meta: Dict[str, Any] = _closed_window_meta(market_id, None, hours_back)
 
         if coin:
             # 특정 종목: per-symbol 논리 키 → PG symbol 필터 라우팅 (기존 경로 유지)
@@ -462,38 +569,48 @@ def _get_latest_signals(
                 return mcp_error(MCPErrorCode.SYMBOL_NOT_FOUND, f"Signal DB not found for {coin} in {market_id}", action=MCPErrorAction.FALLBACK, action_value=f"get_signals(market_id='{market_id}')", fallback_tool=f"market://{market_id}/signals/summary")
 
             symbol_from_file = get_symbol_from_signal_db(sym_db)
-            query = """
-                SELECT *
-                FROM signals
-                WHERE timestamp > (strftime('%s', 'now') - ?)
-            """
-            params: List[Any] = [hours_back * 3600]
 
-            if interval:
-                query += " AND interval = ?"
-                params.append(interval)
+            def _symbol_rows(window_end: Optional[int]) -> List[Dict[str, Any]]:
+                end = int(window_end) if window_end else int(time.time())
+                query = """
+                    SELECT *
+                    FROM signals
+                    WHERE timestamp > ?
+                """
+                params: List[Any] = [end - hours_back * 3600]
+                if window_end:
+                    query += " AND timestamp <= ?"
+                    params.append(end)
 
-            if action_filter:
-                query += " AND action = ?"
-                params.append(action_filter.lower())
+                if interval:
+                    query += " AND interval = ?"
+                    params.append(interval)
 
-            if min_score is not None:
-                query += " AND signal_score >= ?"
-                params.append(min_score)
+                if action_filter:
+                    query += " AND action = ?"
+                    params.append(action_filter.lower())
 
-            if min_confidence is not None:
-                query += " AND confidence >= ?"
-                params.append(min_confidence)
+                if min_score is not None:
+                    query += " AND signal_score >= ?"
+                    params.append(min_score)
 
-            query += " ORDER BY timestamp DESC, signal_score DESC LIMIT ?"
-            params.append(limit)
+                if min_confidence is not None:
+                    query += " AND confidence >= ?"
+                    params.append(min_confidence)
 
-            rows = _safe_query(sym_db, query, tuple(params))
-            for row in rows:
-                all_signals.append(_format_signal_row(row, symbol_from_file=symbol_from_file,
-                                                      market_id=market_id))
-            symbol_count = 1
+                query += " ORDER BY timestamp DESC, signal_score DESC LIMIT ?"
+                params.append(limit)
+                return [_format_signal_row(row, symbol_from_file=symbol_from_file, market_id=market_id)
+                        for row in _safe_query(sym_db, query, tuple(params))]
+
+            all_signals = _symbol_rows(None)
             latest_by_interval = _latest_by_interval(sym_db, market_id)
+            if not all_signals:
+                _last = _last_signal_ts(market_id, symbol_from_file or coin)
+                window_meta = _closed_window_meta(market_id, _last, hours_back)
+                if window_meta.get("window_extended"):
+                    all_signals = _symbol_rows(_last)
+            symbol_count = 1
         else:
             # 시장 전체: PG 통합 쿼리 (2026-08-10 — 동결 glob 열거 대체)
             rows = _query_market_signals_pg(
@@ -502,8 +619,25 @@ def _get_latest_signals(
             )
             if isinstance(rows, dict):  # mcp_error
                 return rows
+            if not rows:
+                _last = _last_signal_ts(market_id, None)
+                window_meta = _closed_window_meta(market_id, _last, hours_back)
+                if window_meta.get("window_extended"):
+                    rows = _query_market_signals_pg(
+                        market_id, interval, action_filter, min_score, min_confidence,
+                        limit, hours_back, window_end=_last,
+                    )
+                    if isinstance(rows, dict):
+                        return rows
             for row in rows:
                 all_signals.append(_format_signal_row(row, market_id=market_id))
+            # [2026-10-19 카나리 M-01] 시장 전체 조회 = 점수 순위 목록 → 법정화폐 스테이블코인 제외
+            #   (get_signals tool 은 llm_factory 입력이 아님 — 원천에서 뺀다. 종목 지정 조회는 그대로 + asset_class 표기)
+            from oneqaz_trading_mcp.asset_class import filter_ranked
+            _n_before = len(all_signals)
+            all_signals = filter_ranked(market_id, all_signals)
+            if len(all_signals) != _n_before:
+                window_meta["excluded_from_ranking"] = {"stablecoin_fiat": _n_before - len(all_signals)}
             symbol_count = len({s["symbol"] for s in all_signals})
 
         # 전체 결과를 점수순으로 정렬 후 limit 적용
@@ -517,6 +651,10 @@ def _get_latest_signals(
             "buy_count": sum(1 for s in signals if s["action"] == "buy"),
             "sell_count": sum(1 for s in signals if s["action"] == "sell"),
             "hold_count": sum(1 for s in signals if s["action"] == "hold"),
+            # [2026-10-18 첫접촉 D1·CF6] 외부 주체용 점수 부호 bias 집계(행동 라벨 집계는 외부에서 미들웨어가 뗀다)
+            "positive_count": sum(1 for s in signals if _to_bias(s.get("signal_score")) == "positive"),
+            "neutral_count": sum(1 for s in signals if _to_bias(s.get("signal_score")) == "neutral"),
+            "negative_count": sum(1 for s in signals if _to_bias(s.get("signal_score")) == "negative"),
             "avg_score": round(sum(s["signal_score"] for s in signals) / len(signals), 3) if signals else 0,
             "db_count": symbol_count,
         }
@@ -565,6 +703,20 @@ def _get_latest_signals(
             "confidence_calibrated_note": _calibration_note(),
             "_llm_summary": llm_summary,
         }
+        # [2026-10-19 카나리 M-02] 세션 메타 — 장 마감이면 basis=last_session, 창을 넓혔으면 window_extended
+        resp["meta"] = window_meta
+        if not signals:
+            _filtered = bool(action_filter or min_score is not None or min_confidence is not None)
+            if _filtered:
+                _gap = {"section": "signals", "reason": "no_match",
+                        "detail": "No signal rows match the filters in this window."}
+            elif window_meta.get("session_state") == "closed":
+                _gap = {"section": "signals", "reason": "data_unavailable",
+                        "detail": "Market closed and no signal rows found for its last session."}
+            else:
+                _gap = {"section": "signals", "reason": "stale",
+                        "detail": f"No signal rows in the last {hours_back}h while the market is trading."}
+            resp["gaps"] = [_gap]
         if latest_by_interval:
             # [2026-10-07 ANS-002] additive — 인터벌별 최신 1행 (hours_back 과 무관한 현재 판정).
             resp["latest_by_interval"] = latest_by_interval
@@ -803,13 +955,39 @@ def _generate_signals_query_summary(
 # ---------------------------------------------------------------------------
 
 _ROLE_DESCRIPTIONS = {
-    'timing': '실제 매수·매도 타이밍 최적화',
+    'timing': '최단 인터벌 — 단기 움직임 관측',  # [2026-10-18 첫접촉] 매매 지시형 문구 제거
     'trend': '단기 추세의 지속/반전 신호 확인',
     'swing': '중기 추세와 파동 구조 파악',
     'regime': '시장 방향성 / 장기 레짐 구분',
     'combined': '모든 역할 통합 분석',
 }
 
+
+
+def _iso_utc(ts: Any) -> Optional[str]:
+    """epoch 초 → ISO UTC 문자열. 값이 없거나 수가 아니면 None (지어내지 않는다)."""
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).isoformat() if ts is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _ci_alignment() -> str:
+    from oneqaz_trading_mcp.compliance import INTERPRETATION as _CI   # [2026-10-23 ZD5] 정렬도 고정 고지(단일 출처)
+    return _CI["alignment"]
+
+# [2026-10-21 카나리 T-08 · S9] 외부 role_analysis 해석 — 두 방향 기준이 다르다는 사실을 그대로 적는다
+ROLE_HIERARCHY_INTERPRETATION = (
+    "roles[*].role_direction = the engine's per-role direction from its learned role score (above +0.05 bullish, "
+    "below -0.05 bearish, otherwise neutral); position_key and alignment are built from it, in the order "
+    "regime_swing_trend_timing (b = bullish, s = bearish, n = neutral). roles[*].bias = the current signal score "
+    "(+-0.1) - a different quantity, so the two can disagree. alignment_score = |sum(weight x direction)| / "
+    "sum(weight) with weights regime 0.35, swing 0.30, trend 0.20, timing 0.15: a neutral role adds to the "
+    "denominator only, and alignment_type is full_aligned at >= 0.70, so a neutral role can still be full_aligned. "
+    "engine_regime is the engine regime label of the regime role (bull / bear / neutral), not a bias. It is a "
+    "different quantity from regime_label in get_signals / get_symbol_context (7-stage relative position of a "
+    "composite indicator within its recent bars), so the two can disagree for the same symbol."
+)
 
 def _get_role_analysis(
     market_id: str,
@@ -863,17 +1041,23 @@ def _get_role_analysis(
             hierarchy_ctx = {}
             combined_row = conn.execute(
                 f"SELECT {hierarchy_col}, signal_score, confidence, action, "
-                "       current_price, target_price, risk_level, volatility "
+                "       current_price, target_price, risk_level, volatility, timestamp "
                 "FROM signals "
                 "WHERE interval = 'combined' "
                 "ORDER BY timestamp DESC LIMIT 1"
             ).fetchone()
 
             if combined_row and combined_row['hierarchy_context']:
-                try:
-                    hierarchy_ctx = _json.loads(combined_row['hierarchy_context'])
-                except Exception:
-                    pass
+                # [2026-10-18 첫접촉 T1] hierarchy_context 는 jsonb 라 psycopg 가 이미 dict 로 준다 —
+                #   종전 json.loads(dict) 가 TypeError → except: pass 로 3시장 전부 {} 였다(요약 "충분치 않음").
+                _hc = combined_row['hierarchy_context']
+                if isinstance(_hc, dict):
+                    hierarchy_ctx = _hc
+                else:
+                    try:
+                        hierarchy_ctx = _json.loads(_hc)
+                    except (TypeError, ValueError):
+                        logger.warning("role_analysis: hierarchy_context 파싱 실패 (%s)", type(_hc).__name__)
 
             # 인터벌 → 역할 매핑 — 시장 인식형 공용 헬퍼.
             # (종전 env CANDLE_INTERVALS 기반은 kr/us 의 5m/30m 을 'unknown' 처리)
@@ -890,6 +1074,8 @@ def _get_role_analysis(
                 roles[role] = {
                     'interval': iv,
                     'role': role,
+                    # [2026-10-18 카나리 CF8] 역할별 데이터 시각 — 인터벌마다 최신 봉 시각이 다르다
+                    'as_of': _iso_utc(row.get('timestamp')),
                     'description': _ROLE_DESCRIPTIONS.get(role, ''),
                     'signal_score': round(row.get('signal_score') or 0, 3),
                     'confidence': round(row.get('confidence') or 0, 3),
@@ -912,16 +1098,53 @@ def _get_role_analysis(
                 }
 
             # hierarchy_context에서 통합 메타 정보 추출
-            hierarchy_summary = {}
+            # [2026-10-19 카나리 I-09] 키가 없으면 기본값(alignment 0.5·'neutral'·'mid')을 실값처럼 채우지 않는다 —
+            #   없는 값은 null, 블록이 통째로 없으면 hierarchy=null + gaps.
+            def _hnum(k: str) -> Optional[float]:
+                try:
+                    return round(float(hierarchy_ctx[k]), 3) if hierarchy_ctx.get(k) is not None else None
+                except (TypeError, ValueError):
+                    return None
+            _H_KEYS = ('alignment_score', 'alignment_type', 'position_key', 'regime_direction',
+                       'overall_progress', 'overall_trend_position', 'regime_transitioning')
+            hierarchy_summary: Optional[Dict[str, Any]] = None
+            role_gaps: List[Dict[str, Any]] = []
             if hierarchy_ctx:
                 hierarchy_summary = {
-                    'alignment_score': round(float(hierarchy_ctx.get('alignment_score', 0.5)), 3),
-                    'alignment_type': hierarchy_ctx.get('alignment_type', 'unknown'),
-                    'position_key': hierarchy_ctx.get('position_key', 'unknown'),
-                    'regime_direction': hierarchy_ctx.get('regime_direction', 'neutral'),
-                    'overall_progress': round(float(hierarchy_ctx.get('overall_progress', 0.5)), 3),
-                    'overall_trend_position': hierarchy_ctx.get('overall_trend_position', 'mid'),
-                    'regime_transitioning': bool(hierarchy_ctx.get('regime_transitioning', False)),
+                    'alignment_score': _hnum('alignment_score'),
+                    'alignment_type': hierarchy_ctx.get('alignment_type'),
+                    'position_key': hierarchy_ctx.get('position_key'),
+                    'regime_direction': hierarchy_ctx.get('regime_direction'),
+                    'overall_progress': _hnum('overall_progress'),
+                    'overall_trend_position': hierarchy_ctx.get('overall_trend_position'),
+                    'regime_transitioning': (bool(hierarchy_ctx['regime_transitioning'])
+                                             if hierarchy_ctx.get('regime_transitioning') is not None else None),
+                }
+                _missing = [k for k in _H_KEYS if hierarchy_summary.get(k) is None]
+                if _missing:
+                    role_gaps.append({"section": "hierarchy", "reason": "data_unavailable",
+                                      "detail": "engine hierarchy context lacks: " + ", ".join(_missing)})
+            else:
+                role_gaps.append({"section": "hierarchy", "reason": "data_unavailable",
+                                  "detail": "no hierarchy context on the latest combined row"})
+
+            # [2026-10-21 카나리 T-08 · S9] 외부 표기 정합 — 엔진 정렬도·position_key 는 역할별 **학습 점수 방향**
+            #   (trade/core/role_context.py, learned_score ±0.05)으로 만드는데 외부에는 그 방향이 없고 bias(저장 signal_score
+            #   ±0.1, K7)만 보였다 → "trend·swing 중립인데 b_b_b_b full_aligned", "regime 중립인데 regime_direction bear" 로 읽혔다
+            #   (진단 §3-8: 엔진 내부 위반 0, 시장당 ~50종목 중 코드≠bias 45~48). 외부에만 엔진 방향을 role_direction 으로 싣고,
+            #   regime_direction(값은 레짐 **라벨**)을 regime_label 로 이름을 바꾼다. 내부 주체는 원 응답 그대로(_external).
+            _levels = (hierarchy_ctx or {}).get('levels')
+            _levels = _levels if isinstance(_levels, dict) else {}
+            for _role, _entry in roles.items():
+                _lv = _levels.get(_role) if isinstance(_levels.get(_role), dict) else {}
+                _entry['_external'] = {'direction': None, 'role_direction': _lv.get('direction')}
+            if hierarchy_summary is not None:
+                hierarchy_summary['_external'] = {
+                    'regime_direction': None,
+                    # [2026-10-26 카나리 retelling ② · WD1] 종전 'regime_label'(10-21 S9) — signals·symbol_context 의
+                    #   7단계 regime_label 과 이름이 겹쳐 같은 종목에서 bearish vs bull 모순으로 읽혔다.
+                    'engine_regime': hierarchy_summary.get('regime_direction'),
+                    'interpretation': ROLE_HIERARCHY_INTERPRETATION + " " + _ci_alignment(),
                 }
 
             # combined 시그널 정보
@@ -938,16 +1161,39 @@ def _get_role_analysis(
                 }
 
             # LLM 요약 생성
-            llm_summary = _generate_role_analysis_summary(coin, roles, hierarchy_summary, combined_info)
+            llm_summary = _generate_role_analysis_summary(coin, roles, hierarchy_summary or {}, combined_info)
 
+            # [2026-10-18 카나리 CF8 · F4] timestamp = 데이터(combined 행) 시각. 종전엔 응답 시각이라 같은
+            #   사이클의 get_signal_detail 과 시각이 어긋났다. 응답 시각은 served_at 으로 분리.
+            from oneqaz_trading_mcp.entity.session import data_basis as _data_basis, session_state as _session_state
+            _combined_ts = None
+            if combined_row is not None:
+                try:
+                    _combined_ts = float(combined_row['timestamp']) if combined_row['timestamp'] is not None else None
+                except (TypeError, ValueError, KeyError, IndexError):
+                    _combined_ts = None
+            _sess = _session_state(market_id)
             return {
                 'market_id': market_id,
                 'symbol': coin,
-                'timestamp': datetime.now(timezone.utc).isoformat(),
+                'timestamp': _iso_utc(_combined_ts),
+                'served_at': datetime.now(timezone.utc).isoformat(),
+                'meta': {
+                    'data_as_of': _iso_utc(_combined_ts),
+                    'session_state': _sess,
+                    'basis': _data_basis(market_id, _combined_ts, _sess),
+                    'timestamp_basis': "timestamp = latest combined signal row time; roles[*].as_of = each "
+                                       "interval's latest row time; served_at = response time",
+                },
                 'roles': roles,
+                # [2026-10-19 카나리 M-05] 역할 → 인터벌 — 시장마다 다르다(coin timing 15m·swing 240m / kr·us 5m·30m)
+                'role_intervals': {r: iv for iv, r in role_map.items() if iv != 'combined'},
+                'role_intervals_note': "Role-to-interval mapping differs by market; compare roles across markets "
+                                       "only with these intervals in mind.",
                 'hierarchy': hierarchy_summary,
                 'combined': combined_info,
                 '_llm_summary': llm_summary,
+                **({'gaps': role_gaps} if role_gaps else {}),
             }
 
     except Exception as e:
@@ -986,12 +1232,14 @@ def _generate_role_analysis_summary(
         lines.append(f"    └ {desc}")
 
     if hierarchy:
-        align = hierarchy.get('alignment_score', 0.5)
-        a_type = hierarchy.get('alignment_type', '?')
-        pos_key = hierarchy.get('position_key', '?')
-        trend_pos = hierarchy.get('overall_trend_position', '?')
-        transitioning = hierarchy.get('regime_transitioning', False)
-        lines.append(f"  [통합] alignment={align:.2f}({a_type}), 방향조합={pos_key}, 추세위치={trend_pos}" +
+        # [2026-10-19 I-09] 없는 값은 None — 기본값으로 채우지 않는다(요약도 'n/a')
+        align = hierarchy.get('alignment_score')
+        a_type = hierarchy.get('alignment_type') or 'n/a'
+        pos_key = hierarchy.get('position_key') or 'n/a'
+        trend_pos = hierarchy.get('overall_trend_position') or 'n/a'
+        transitioning = bool(hierarchy.get('regime_transitioning'))
+        align_s = f"{align:.2f}" if isinstance(align, (int, float)) else "n/a"
+        lines.append(f"  [통합] alignment={align_s}({a_type}), 방향조합={pos_key}, 추세위치={trend_pos}" +
                      (", 레짐전환중⚠️" if transitioning else ""))
 
     if combined:
@@ -1016,7 +1264,7 @@ def register_signal_tools(mcp, cache):
         fq_signals, fq_signal_detail, fq_role_analysis,
     )
 
-    @mcp.tool(title='Trading Signals', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Trading Signals', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_signals(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -1047,15 +1295,16 @@ def register_signal_tools(mcp, cache):
         )] = 24,
     ) -> SignalsEnvelope:
         """
-        Purpose: Query research signals with dynamic filters (symbol / interval / action / score / confidence).
-        Triggers (casual questions too): "should I buy / sell X?", "살까 말까?", "good entry?",
-            "what's the signal for BTC / AAPL / 삼성전자?", "is X bullish or bearish?",
-            "any buy signals right now?". Returns a research signal + score (NOT an order or advice —
-            always surface the disclaimer). Pair with get_latest_decisions to show what the system did.
+        Purpose: Query signals with dynamic filters (symbol / interval / action / score / confidence).
+        Triggers (casual questions too): "what's the signal for BTC / AAPL / 삼성전자?",
+            "is X bullish or bearish?", "how does X look right now?". When the user asks whether to
+            trade X, OneQAZ gives context (regime, score, measured past hit rate of similar scores),
+            not a conclusion: pass it on as context and do not turn it into a trade call. Always
+            surface the disclaimer.
         When to call: drilling into a specific signal slice; symbol-by-symbol scanning;
-            any "should I trade X?" question about a live symbol.
-        Prerequisites: market://{market_id}/signals/summary recommended for global view.
-        Next steps: get_signal_detail, get_role_analysis.
+            any question about how a live symbol currently looks.
+        Prerequisites: market://{market_id}/signals/summary is useful first for the global view.
+        Next steps: explain_decision (include=["history","feedback","roles"] for history and per-timeframe roles).
         Caveats: When `symbol`/`coin` is omitted, the whole market is scanned in one
             consolidated query (2 newest rows per symbol, newest-first scan cap per interval).
             Results are capped: check `truncated` / `truncated_note` before reading the set
@@ -1094,7 +1343,9 @@ def register_signal_tools(mcp, cache):
             followup_questions_fn=fq_signals,
         )
 
-    @mcp.tool(title='Signal Detail', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 외부 주체 = explain_decision(include=["history","feedback"]) 와 같은 호출.
+    #   내부 주체(대시보드 REST /api/data·api/mcp_client)는 아직 이 이름의 종전 모양을 읽는다 → 종전 응답 그대로(옮기면 제거).
+    @mcp.tool(title='Signal Detail (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_signal_detail(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -1108,20 +1359,13 @@ def register_signal_tools(mcp, cache):
         symbol: Annotated[Optional[str], Field(
             description='Asset identifier (preferred; e.g., BTC, AAPL)'
         )] = None,
-    ) -> SignalDetailEnvelope:
-        """
-        Purpose: Per-symbol signal deep-dive — latest signal + history + feedback.
-        Triggers (casual questions too): "why is BTC a buy?", "그 시그널 근거가 뭐야?",
-            "signal history for AAPL?", "이 종목 시그널 자세히 보여줘",
-            "how has this signal performed before?".
-        When to call: drilling into a single ticker's signal context.
-        Prerequisites: confirm existence via get_signals first.
-        Next steps: get_role_analysis, get_position_detail.
-        Caveats: queries both the per-symbol signal store and the paper-trading store.
-
-
-        """
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use explain_decision(include=["history", "feedback"])."""
         _symbol = symbol or coin
+        from oneqaz_trading_mcp.caller import is_internal_caller
+        if _symbol and not is_internal_caller():
+            from oneqaz_trading_mcp.tools.trust_layer import explain_decision_impl
+            return await explain_decision_impl(market_id=market_id, symbol=_symbol, include=["history", "feedback"])
         if not _symbol:
             return mcp_error(
                 MCPErrorCode.MISSING_REQUIRED_FIELD,
@@ -1143,7 +1387,9 @@ def register_signal_tools(mcp, cache):
             followup_questions_fn=fq_signal_detail,
         )
 
-    @mcp.tool(title='Interval Role Analysis', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 외부 주체 = explain_decision(include=["roles"]) 와 같은 호출.
+    #   내부 주체(대시보드 REST·api/mcp_client)는 종전 응답 그대로(옮기면 제거).
+    @mcp.tool(title='Interval Role Analysis (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_role_analysis(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -1154,20 +1400,13 @@ def register_signal_tools(mcp, cache):
         symbol: Annotated[Optional[str], Field(
             description='Asset identifier (preferred; e.g., BTC, AAPL)'
         )] = None,
-    ) -> RoleAnalysisEnvelope:
-        """
-        Purpose: Role-aware signal alignment per symbol (timing / trend / swing / regime) plus hierarchy alignment.
-        Triggers (casual questions too): "is BTC bullish across timeframes?", "단기랑 장기가 같은 방향이야?",
-            "multi-timeframe view for AAPL?", "시간대별 신호가 일치해?", "short-term vs long-term signal?".
-        When to call: multi-timeframe analysis, cross-role agreement checks.
-        Prerequisites: get_signal_detail recommended.
-        Next steps: market://{market_id}/unified/symbol/{symbol}, get_position_detail.
-        Caveats: based on hierarchy_context (the stored multi-timeframe alignment snapshot) —
-            empty when collector lag is high.
-
-
-        """
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use explain_decision(include=["roles"])."""
         _symbol = symbol or coin
+        from oneqaz_trading_mcp.caller import is_internal_caller
+        if _symbol and not is_internal_caller():
+            from oneqaz_trading_mcp.tools.trust_layer import explain_decision_impl
+            return await explain_decision_impl(market_id=market_id, symbol=_symbol, include=["roles"])
         if not _symbol:
             return mcp_error(
                 MCPErrorCode.MISSING_REQUIRED_FIELD,

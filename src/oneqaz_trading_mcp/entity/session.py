@@ -7,13 +7,19 @@
 pykrx 로 **외부 네트워크**를 부른다(`is_kr_holiday_today`). 응답 경로가 외부 API 를 기다리면 안 되므로
 같은 시간표 + `holidays` 달력(market_hours 가 먼저 보는 것과 같은 달력)만 쓴다. 임시 휴장은 못 잡지만,
 basis 는 달력이 아니라 **데이터 시각**으로 판정하므로 임시 휴장에도 "전 세션 기준" 이 정직하게 나온다.
+
+[2026-11-01 시장 상태 1단계 — D1·D2] 특례 세션(수능 10:00~16:30 · 새해 첫 거래일 10:00 개장)과 NYSE 반일장(13:00 ET)은
+`session_times()` 가 market_hours 의 **네트워크 없는** 표·함수(KRX_SPECIAL_SESSIONS · KR_NEWYEAR_OPEN · us_is_early_close)를
+그대로 읽어 반영한다 — MCP 쪽 사본은 두지 않는다. 종전엔 고정 시각이라 반일장 13:00~16:00 ET 를 장중, 수능일 09:00~10:00 을
+장중·15:30~16:30 을 마감으로 냈다(진단 `ai_brain/main_pc_tasks/diag_market_state_scenarios_2026_10_31.md` §1-3).
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time as dtime, timedelta, timezone
-from typing import Optional
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from functools import lru_cache
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("MarketMCP")
 
@@ -53,6 +59,53 @@ def _is_holiday(market: str, d) -> bool:
     return False
 
 
+@lru_cache(maxsize=128)
+def session_times(market: str, d: date) -> Tuple[dtime, dtime]:
+    """그 현지 날짜의 정규장 (개장, 마감) — kr_stock·us_stock. 휴장 여부는 보지 않는다(`_is_holiday` 가 따로 본다).
+
+    특례는 엔진·수집기가 쓰는 market_hours 의 표·판정을 그대로 쓴다: 수능 등 `KRX_SPECIAL_SESSIONS` →
+    새해 첫 거래일 `KR_NEWYEAR_OPEN` → NYSE 반일장 `us_is_early_close`(holidays.NYSE half_day 중 '1:00pm').
+    평상일은 위 상수 — market_hours 의 env 재정의(KRX_MARKET_START 등)는 수집기 검증용이라 따르지 않는다.
+    """
+    from data_collection import market_hours as _mh
+    if market == "kr_stock":
+        special = _mh.KRX_SPECIAL_SESSIONS.get(d)
+        if special is not None:
+            return special[0], special[1]
+        if d.month == 1 and d == _mh.kr_newyear_first_trading_day(d.year):
+            return _mh.KR_NEWYEAR_OPEN, _KR_CLOSE
+        return _KR_OPEN, _KR_CLOSE
+    if market == "us_stock":
+        if _mh.us_is_early_close(d):
+            return _US_OPEN, _mh.US_EARLY_CLOSE
+        return _US_OPEN, _US_CLOSE
+    raise ValueError(f"session_times: 세션 시간표가 없는 시장 {market!r}")
+
+
+def session_special(market: str, d: date) -> Optional[Dict[str, Any]]:
+    """평상 시간표와 다른 날이면 표기 블록, 아니면 None. 휴장일은 None(세션이 없다 — closed_reason=holiday 가 말한다).
+
+    us_stock 반일장 → `early_close` 블록 / kr_stock 특례 세션 → `special_session` 블록 (제안서 KQ8 a).
+    """
+    if market not in ("kr_stock", "us_stock") or d.weekday() >= 5 or _is_holiday(market, d):
+        return None
+    o, c = session_times(market, d)
+    if market == "us_stock":
+        if c == _US_CLOSE:
+            return None
+        return {"close_local": c.strftime("%H:%M"), "tz": "America/New_York",
+                "source": "holidays.NYSE half_day (data_collection.market_hours.us_is_early_close)"}
+    if (o, c) == (_KR_OPEN, _KR_CLOSE):
+        return None
+    from data_collection import market_hours as _mh
+    special = _mh.KRX_SPECIAL_SESSIONS.get(d)
+    return {"open_local": o.strftime("%H:%M"), "close_local": c.strftime("%H:%M"), "tz": "Asia/Seoul",
+            "reason": "csat" if special is not None and "수능" in special[2] else
+                      ("special_session" if special is not None else "new_year_first_trading_day"),
+            "source": ("data_collection.market_hours.KRX_SPECIAL_SESSIONS" if special is not None
+                       else "data_collection.market_hours.KR_NEWYEAR_OPEN")}
+
+
 def session_state(market: str, now: Optional[datetime] = None) -> str:
     """'always_open' (crypto) | 'open' | 'closed'."""
     if market == "crypto":
@@ -60,14 +113,13 @@ def session_state(market: str, now: Optional[datetime] = None) -> str:
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if market == "kr_stock":
         local = now_utc.astimezone(_KST)
-        lo, hi = _KR_OPEN, _KR_CLOSE
     elif market == "us_stock":
         local = now_utc.astimezone(_us_eastern())
-        lo, hi = _US_OPEN, _US_CLOSE
     else:
         return "closed"
     if local.weekday() >= 5 or _is_holiday(market, local.date()):
         return "closed"
+    lo, hi = session_times(market, local.date())
     return "open" if lo <= local.time() <= hi else "closed"
 
 
@@ -103,12 +155,9 @@ def structure_basis(market: str, updated_ts: Optional[float], session: str,
     if session == "closed":
         return "last_session"
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    if market == "kr_stock":
-        local = now_utc.astimezone(_KST)
-        opened = local.replace(hour=_KR_OPEN.hour, minute=_KR_OPEN.minute, second=0, microsecond=0)
-    else:
-        local = now_utc.astimezone(_us_eastern())
-        opened = local.replace(hour=_US_OPEN.hour, minute=_US_OPEN.minute, second=0, microsecond=0)
+    local = now_utc.astimezone(_KST if market == "kr_stock" else _us_eastern())
+    open_t = session_times(market, local.date())[0]   # 수능·새해 첫 거래일 10:00
+    opened = local.replace(hour=open_t.hour, minute=open_t.minute, second=0, microsecond=0)
     return "intraday" if float(updated_ts) >= opened.timestamp() else "last_session"
 
 
@@ -150,6 +199,28 @@ def epoch_from_any(v) -> Optional[float]:
     if iso is None:
         return None
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def structure_as_of(market: str, updated_ts: Optional[float], basis: str) -> "tuple[Optional[str], str]":
+    """[2026-10-21 카나리 T-02 · S13] 구조 headline 의 시각 = **데이터 기준**(세션), 계산 시각이 아니다.
+
+    반환 (as_of, 문장 표현):
+      - last_session : as_of = 그 세션의 현지 날짜(data_through), 문장 "MM-DD close"
+      - intraday     : as_of = 오늘 현지 날짜(진행 중 세션), 문장 "MM-DD session in progress"
+      - crypto(24h)  : 세션이 없다 — as_of = 계산 시각 그대로, 문장 "MM-DD HH:MM KST"
+    계산 시각은 meta.computed_at 에만 둔다. data_through 산출은 mcps/market_meta.session_meta(K4)와 같은 규칙.
+    """
+    if updated_ts is None:
+        return None, "unknown time"
+    if market == "crypto":
+        return iso_utc(updated_ts), kst_label(updated_ts)
+    from oneqaz_trading_mcp.market_meta import session_meta
+    comp = datetime.fromtimestamp(float(updated_ts), tz=timezone.utc)
+    dt = session_meta(market, comp).get("data_through")
+    if not dt:
+        return iso_utc(updated_ts), kst_label(updated_ts)
+    mmdd = dt[5:]
+    return dt, (f"{mmdd} session in progress" if basis == "intraday" else f"{mmdd} close")
 
 
 def kst_label(ts: Optional[float]) -> str:

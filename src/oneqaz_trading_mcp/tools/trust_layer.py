@@ -27,12 +27,15 @@ B2AI 구매 여정을 위한 신뢰 증명 도구. AI 에이전트가 OneQAZ MCP
 
 from __future__ import annotations
 
+from oneqaz_trading_mcp.compliance import INTERPRETATION  # [2026-10-28 첫접촉 1-b probe 4] 해석 지침 단일 소스
+
 import asyncio
+import json
 import logging
 import os
 import re
 from pathlib import Path
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import Field
 
@@ -47,6 +50,8 @@ from oneqaz_trading_mcp.config import (
     US_DATA_DIR,
     get_market_db_path,
 )
+from oneqaz_trading_mcp.compliance import BIAS_THRESHOLD as _BIAS_THRESHOLD, to_bias as _to_bias
+from oneqaz_trading_mcp.compliance import execution_event as _compliance_execution_event
 # Pinned outputSchema for the three Trust Layer tools that AI clients hit hardest.
 # FastMCP introspects function return annotations and publishes the resulting
 # Pydantic JSONSchema as `outputSchema` in tools/list.
@@ -62,6 +67,7 @@ try:
         NewsCausalityBreakdownEnvelope,
         NewsLeadingIndicatorPerformanceEnvelope,
         PredictionAccuracyEnvelope,
+        PredictionAccuracyViewsEnvelope,
         StrategyLeaderboardEnvelope,
         StructureCalibrationEnvelope,
         StructureValidationHistoryEnvelope,
@@ -77,6 +83,7 @@ except ImportError:  # pragma: no cover
     NewsCausalityBreakdownEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
     NewsLeadingIndicatorPerformanceEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
     PredictionAccuracyEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
+    PredictionAccuracyViewsEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
     StrategyLeaderboardEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
     StructureCalibrationEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
     StructureValidationHistoryEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
@@ -142,11 +149,15 @@ def _forecast_baseline_aggregates(data: dict) -> Dict[str, Any]:
     def _avg(v):
         return sum(v) / len(v) if v else None
     edges = data.get("edge_cells") or []
+    # [2026-10-18 첫접촉 T8] edge/anti 목록은 [:10] 로 잘려 실린다 — 개수는 잘리기 전 총량 필드로.
+    edge_total = data.get("edge_cells_total")
     return {
         "n": len(accs), "acc": _avg(accs), "pers": _avg(pers),
         "maj": _avg(majs), "maj_acc": _avg(maj_accs), "maj_n": len(majs), "beats_maj": beats,
-        "edge_n": len(edges),
-        "edge_beats_maj": sum(1 for c in edges if c.get("beats_majority_baseline")),
+        "edge_n": edge_total if isinstance(edge_total, int) else len(edges),
+        "edge_beats_maj": (data.get("edge_cells_beating_majority_total")
+                           if isinstance(data.get("edge_cells_beating_majority_total"), int)
+                           else sum(1 for c in edges if c.get("beats_majority_baseline"))),
     }
 
 
@@ -204,6 +215,12 @@ def _ai_summary_leaderboard(data: dict) -> str:
     meta = data.get("meta", {}) or {}
     measured = meta.get("measured_entries", 0)
     synth = meta.get("synthesized_entries", 0)
+    withheld = meta.get("synthesized_entries_withheld")
+    if withheld is not None:  # [2026-11-02 노출 표면 P0] 외부 보기 — 합성 행은 빠져 있다
+        return (
+            f"Leaderboard — GLOBAL: {len(lb)} measured entries ({withheld} synthesized entries withheld); "
+            f"per-symbol measured: {len(per_sym)}"
+        )
     return (
         f"Leaderboard — GLOBAL: {len(lb)} entries (measured {measured}, synth {synth}); "
         f"per-symbol measured: {len(per_sym)}"
@@ -270,25 +287,29 @@ def _user_summary_macro_map(data: dict) -> str:
 
 
 def _ai_summary_explain(data: dict) -> str:
+    # [2026-10-18 첫접촉 D4] verdict(STRONG_BUY 등) 폐기 → 점수·bias·과거 등급만 서술한다.
     sym = data.get("symbol", "?")
-    rec = data.get("overall_recommendation", {}) or {}
-    return f"{sym} explanation — verdict={rec.get('verdict', '?')}"
+    a = data.get("overall_assessment", {}) or {}
+    score = a.get("score")
+    score_txt = f"{score:+.3f}" if isinstance(score, (int, float)) else "n/a"
+    hist = ((a.get("evidence_basis") or {}).get("historical_class")) or "none"
+    return f"{sym} explanation — score={score_txt}, bias={a.get('bias') or 'n/a'}, pooled_history={hist}"
 
 
 def _user_summary_explain(data: dict) -> str:
     sym = data.get("symbol", "?")
-    rec = data.get("overall_recommendation", {}) or {}
-    text = rec.get("text") or ""
+    a = data.get("overall_assessment", {}) or {}
+    text = a.get("text") or ""
     if text:
         # [2026-10-07 ANS-001] '.' 단순 분할은 "+0.160" 같은 수치에서 문장을 자른다 → 문장 경계로만.
-        # 첫 문장(판정) + 마지막 문장(실행 사실: 보유 중/매수/결정 없음)을 함께 싣는다 —
-        # 판정만 인용되면 '보유 중이라 추매 안 함' 이라는 핵심 사실이 사라진다.
+        # 첫 문장(점수·bias) + 실행 사실 문장을 함께 싣는다 — 점수만 인용되면 '이미 보유 중이라
+        # 추가 포지션 없음' 이라는 핵심 사실이 사라진다.
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
         if sentences:
             first = sentences[0]
-            last = sentences[-1] if len(sentences) > 1 else ""
-            return f"{sym}: {first}" + (f" {last}" if last and last != first else "")
-    return f"{sym} 종목의 의사결정 근거를 종합 분석한 결과입니다."
+            exec_s = next((s for s in sentences[1:] if "simulated execution" in s or "paper position" in s), "")
+            return f"{sym}: {first}" + (f" {exec_s}" if exec_s and exec_s != first else "")
+    return f"{sym} 종목의 점수·근거 입력을 정리한 결과입니다."
 
 
 def _ai_summary_backtest_tuning(data: dict) -> str:
@@ -381,30 +402,46 @@ def _user_summary_governance(data: dict) -> str:
     return "외부 feature 거버넌스 데이터가 아직 충분치 않습니다." + frozen_note
 
 
-def _ai_summary_active_pred(data: dict) -> str:
+def _active_pred_counts(data: dict) -> tuple:
+    """[2026-10-18 첫접촉 T4] (총 대기 수, 반환 수) — 반환 수(LIMIT)를 총량으로 말하지 않는다."""
     preds = data.get("predictions", []) or []
-    return f"Active predictions — {len(preds)} pending forecasts"
+    total = (data.get("meta") or {}).get("total_active")
+    return (total if isinstance(total, int) else len(preds)), len(preds)
+
+
+def _ai_summary_active_pred(data: dict) -> str:
+    total, shown = _active_pred_counts(data)
+    return f"Active predictions — {total} pending forecasts ({shown} shown)"
 
 
 def _user_summary_active_pred(data: dict) -> str:
-    preds = data.get("predictions", []) or []
-    if not preds:
+    total, shown = _active_pred_counts(data)
+    if not total:
         return "현재 검증 대기 중인 예측이 없습니다."
-    return f"OneQAZ는 현재 {len(preds)}개의 예측을 미리 기록해 두고 결과를 검증할 예정입니다."
+    return f"OneQAZ는 현재 {total}개의 예측을 미리 기록해 두고 결과를 검증할 예정입니다(최근 {shown}건 표시)."
+
+
+def _cross_corr_total(data: dict) -> int:
+    """[2026-10-18 첫접촉 T5] 반환 수(LIMIT 100)가 아니라 적재 총량."""
+    corrs = data.get("correlations", []) or []
+    total = (data.get("meta") or {}).get("correlation_total")
+    return total if isinstance(total, int) else len(corrs)
 
 
 def _ai_summary_cross_corr(data: dict) -> str:
     corrs = data.get("correlations", []) or []
     decoup = data.get("decoupling", []) or []
-    return f"Cross-market — {len(corrs)} correlations, {len(decoup)} decoupling events"
+    return (f"Cross-market — {_cross_corr_total(data)} co-occurrence sequences ({len(corrs)} shown), "
+            f"{len(decoup)} decoupling events")
 
 
 def _user_summary_cross_corr(data: dict) -> str:
     corrs = data.get("correlations", []) or []
     decoup = data.get("decoupling", []) or []
     if not corrs and not decoup:
-        return "시장 간 상관관계 데이터가 아직 누적되지 않았습니다."
-    return f"시장 간 상관관계 {len(corrs)}쌍과 디커플링 이벤트 {len(decoup)}건이 추적되고 있습니다."
+        return "시장 간 동시발생 데이터가 아직 누적되지 않았습니다."
+    return (f"시장 간 국면 전환 동시발생 기록 {_cross_corr_total(data)}건(상위 {len(corrs)}건 표시)과 "
+            f"디커플링 이벤트 {len(decoup)}건이 기록되어 있습니다.")
 
 
 def _ai_summary_struct_calib(data: dict) -> str:
@@ -427,18 +464,26 @@ def _user_summary_struct_calib(data: dict) -> str:
     return f"섹터/그룹 차원의 구조 예측 보정 데이터 {total}건이 누적되어 있습니다."
 
 
+def _struct_hist_counts(data: dict) -> tuple:
+    """[2026-10-18 첫접촉 T6] (고유 날짜 수, 시장 수, 행 수) — 행은 (시장, 날짜) 단위다."""
+    rows = data.get("history", []) or data.get("entries", []) or []
+    dates = {r.get("date") for r in rows if isinstance(r, dict)}
+    markets = {r.get("market_id") for r in rows if isinstance(r, dict)}
+    return len(dates), len(markets), len(rows)
+
+
 def _ai_summary_struct_hist(data: dict) -> str:
     if data.get("error"):
         return f"Structure history unavailable: {data.get('reason', '?')[:50]}"
-    days = data.get("history", []) or data.get("entries", []) or []
-    return f"Structure validation history — {len(days)} daily entries"
+    n_days, n_mk, n_rows = _struct_hist_counts(data)
+    return f"Structure validation history — {n_days} days × {n_mk} market(s) ({n_rows} rows)"
 
 
 def _user_summary_struct_hist(data: dict) -> str:
     if data.get("error"):
         return "구조 검증 이력 데이터가 아직 준비되지 않았습니다."
-    days = data.get("history", []) or data.get("entries", []) or []
-    return f"구조 예측 검증 일자별 이력 {len(days)}일치가 시계열로 기록되어 있습니다."
+    n_days, n_mk, n_rows = _struct_hist_counts(data)
+    return f"구조 예측 검증 이력 {n_days}일 × {n_mk}개 시장({n_rows}행)이 시계열로 기록되어 있습니다."
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -555,6 +600,15 @@ def _macro_target(market: Optional[str]) -> Optional[str]:
 # 매번 계산하므로 누적 카운터를 따로 두지 않는다(외부에서 get_resolved_predictions 로 재계산 가능).
 # 값은 accuracy_ext.LABEL_DEFINITION_CUTOVER 와 같다 (테스트 test_accuracy_ext 가 동일성 확인).
 LABEL_DEFINITION_CUTOVER = "2026-09-30T15:55:00+00:00"
+# accuracy_ema_recent 의 실효 창 = 1/alpha (alpha 0.02 = market/global_regime/learning/prediction_validator.py ema_alpha).
+#   최근 50건이 EMA 가중치의 약 64%(1 - 0.98^50)를 갖는다.
+_EMA_EFFECTIVE_WINDOW = 50
+_EMA_WINDOW_DEFINITION = (
+    "ema_effective_window = 1/alpha = 50: the latest 50 resolved predictions carry about 64% of "
+    "accuracy_ema_recent's weight. samples_cumulative (= samples) counts every resolution since the cell "
+    "started, across methodology eras; accuracy is that cumulative hit rate. For the current label "
+    "definition only, read accuracy_since_label_change with samples_since_label_change."
+)
 _MAJORITY_WINDOW_DAYS = 200  # 상한 (먼 미래 성능 보호 — 실제 창 시작은 max(전환 시각, now-200d))
 
 
@@ -801,13 +855,8 @@ def _get_prediction_accuracy(
                 drift = {
                     "recent_vs_cumulative": round(ema - acc_primary, 3),
                     "direction": direction,
-                    "interpretation": (
-                        f"Recent-window EMA ({ema:.3f}) deviates {abs(ema - acc_primary):.3f} "
-                        f"from long-term cumulative ({acc_primary:.3f}). CAUTION: under "
-                        f"autocorrelated outcomes (see lag1_rho) the EMA largely tracks "
-                        f"whether the CURRENT regime episode is being guessed — do not read "
-                        f"this as skill improving/degrading; treat as a drift hint only."
-                    ),
+                    "interpretation": INTERPRETATION["accuracy_drift"].format(
+                        ema=ema, gap=abs(ema - acc_primary), cumulative=acc_primary),
                 }
 
             if src not in summary:
@@ -828,6 +877,11 @@ def _get_prediction_accuracy(
                 entry["confidence_interval_95"] = ci
             if drift is not None:
                 entry["drift"] = drift
+            # [2026-10-18 카나리 후속 CF11] EMA 와 누적 표본을 한 줄로 읽으면 'samples 건의 최근 적중률' 로 오독된다
+            #   (energy: 누적 수백 건 옆 EMA 0.0 = 최근 연속 오답). 창 길이와 누적 표본을 이름으로 갈라 둔다.
+            #   외부 전용 추가 — ReactAgent 가 이 tool 을 부르므로 10-20 판정 동결 중 내부 모양은 그대로.
+            entry["_external"] = {"samples_cumulative": entry["samples"],
+                                  "ema_effective_window": _EMA_EFFECTIVE_WINDOW}
 
             # [2026-07-20 RCA T1/T2/T3] 확장 필드 병합 (schema_version 1.1 additive)
             ext = ext_map.get((src, tgt, lag))
@@ -836,6 +890,8 @@ def _get_prediction_accuracy(
                 entry.update({
                     "n_nominal": ext.get("n_nominal"),
                     "n_effective": _safe_float(ext.get("n_effective")) if ext.get("n_effective") is not None else None,
+                    # [2026-10-26 AUDIT §2-3] 유효표본 경고(additive) — 명목 n 1,228 인 셀의 n_eff 가 48.6 인 부류. 100 미만이면 상관 시행이라 CI 를 더 넓게 읽을 것.
+                    "low_effective_sample": (_safe_float(ext.get("n_effective")) < 100.0) if ext.get("n_effective") is not None else None,
                     "lag1_rho": _safe_float(ext.get("lag1_rho")) if ext.get("lag1_rho") is not None else None,
                     "n_episodes": ext.get("n_episodes"),
                     "persistence_accuracy": _safe_float(ext.get("persistence_accuracy")) if ext.get("persistence_accuracy") is not None else None,
@@ -911,6 +967,7 @@ def _get_prediction_accuracy(
                             "skill_ci_high": skill_ci[1],
                             "n_nominal": entry.get("n_nominal", n),
                             "n_effective": entry.get("n_effective"),
+                            "low_effective_sample": entry.get("low_effective_sample"),
                             # [2026-10-07 TRUST-001] 더 엄격한 자명 기준선과의 비교 (additive)
                             "majority_class_baseline": entry.get("majority_class_baseline"),
                             "accuracy_since_label_change": entry.get("accuracy_since_label_change"),
@@ -965,20 +1022,7 @@ def _get_prediction_accuracy(
                 "as ci_naive for transparency; it assumes independent Bernoulli trials, which "
                 "measured lag-1 rho of 0.80-0.90 (kr/us cells) violates badly."
             ),
-            "interpretation": (
-                "Predictions are 3-class (bearish/neutral/bullish). Regimes are sticky, so "
-                "the honest null model is PERSISTENCE (the regime observed at prediction "
-                "creation persists), not the uniform 0.333: in 2026-07 the 97-99% coin cells "
-                "sat within 0.05pp of pure persistence (zero alpha). Judge each cell by "
-                "skill_score = (accuracy - persistence_accuracy) / (1 - persistence_accuracy) "
-                "with its skill_ci_95 (autocorrelation-corrected). n_effective << n_nominal "
-                "means outcomes are batch-correlated; never treat n_nominal as independent "
-                "evidence. accuracy_v2_only covers resolutions on/after the 2026-07-08 "
-                "methodology-v2 cutover; methodology_mixed=true marks cells whose cumulative "
-                "figures mix v1 and v2 judging. accuracy_ema_recent (alpha=0.02) degrades "
-                "into an 'is the current regime episode being guessed right' indicator under "
-                "autocorrelation — use for drift hints only."
-            ),
+            "interpretation": INTERPRETATION["get_prediction_accuracy"],
             "edge_cells_criteria": (
                 "criteria v2 (2026-07-20): edge_cells = forecast cells (horizon_type='forecast') "
                 "with skill_ci_95 lower bound > 0 and samples >= 100 — i.e. beats the "
@@ -1040,8 +1084,9 @@ def _get_prediction_accuracy(
             # [2026-07-08] 방법론 공개 — 감사 AI 가 물어볼 것을 먼저 답한다
             "actual_regime_methodology": (
                 "actual regime = mode of regime_label over the target market's candles in the "
-                "trailing 2h window at resolution time (v2, 2026-07-08; falls back to the "
-                "latest labeled candle when the market is closed). Cells with lag_bucket=0h "
+                "trailing 2h window at resolution time (v2, 2026-07-08). Judge v3 (2026-10-07): "
+                "when the market is closed the trailing-2h mode is anchored at the market's latest "
+                "candle (v2 used a single arbitrary latest candle). Cells with lag_bucket=0h "
                 "are resolved within the same analyzer cycle they were created — these are "
                 "NOWCAST consistency checks, not forecasts (see horizon_type per cell). "
                 "Filter horizon_type='forecast' when evaluating predictive skill. "
@@ -1061,6 +1106,7 @@ def _get_prediction_accuracy(
             "disclosures with coordinates and mitigation policy tags), ledger_health "
             "(grading-pipe liveness badge). All 1.0/1.1 fields preserved unchanged."
         )
+        meta.setdefault("_external", {})["accuracy_fields_definition"] = _EMA_WINDOW_DEFINITION
         extras: Dict[str, Any] = {}
         try:
             from oneqaz_trading_mcp.tools.trust_extras import get_trust_extras
@@ -1072,6 +1118,10 @@ def _get_prediction_accuracy(
             "summary": summary,
             "edge_cells": edge_cells[:10],
             "anti_predictive_cells": anti_cells[:10],
+            # [2026-10-18 첫접촉 T8] 잘리기 전 총량 — 종전엔 [:10] 뒤 len 이라 anti 19개를 '10개' 로 말했다.
+            "edge_cells_total": len(edge_cells),
+            "anti_predictive_cells_total": len(anti_cells),
+            "edge_cells_beating_majority_total": sum(1 for c in edge_cells if c.get("beats_majority_baseline")),
             "meta": meta,
             **extras,
         }
@@ -1091,6 +1141,37 @@ def _get_prediction_accuracy(
 # ---------------------------------------------------------------------------
 # P0 Tool 2: get_backtest_tuning_state — Layer B (자기 보정 증명)
 # ---------------------------------------------------------------------------
+
+# [2026-10-28 카나리 J-04 · KD6(a)] 튜닝 정지 판정 — get_backtest_tuning_state 와 influence map·엔티티 링크가 같은 규칙.
+#   ① backtester 표기(status = stale_deprecated | stale_no_sample, migrations/backtest_tuning_stale.sql)
+#   ② 경과 > TUNING_STALE_HOURS (backtester 표기 전 행·루프가 멈춘 경우까지 덮는다 — 종전 48h 규칙 유지)
+#   런타임은 stale 행도 그대로 쓴다(교체 = KD6(b), 판정 뒤) — 이 표기는 "이 값은 갱신이 멈췄다" 는 사실만 말한다.
+TUNING_STALE_HOURS = 48
+_TUNING_STALE_REASONS = {
+    "stale_deprecated": "cell_deprecated_not_retuned",
+    "stale_no_sample": "no_public_samples_in_backtest_window",
+}
+
+
+def tuning_staleness(last_backtest: Any, status: Optional[str], now: Optional[Any] = None) -> Dict[str, Any]:
+    """{stale: bool|None, stale_reason: str|None}. last_backtest 를 못 읽고 표기도 없으면 stale=None(미상)."""
+    from datetime import datetime as _dt, timezone as _tz
+    now = now or _dt.now(_tz.utc)
+    reason = _TUNING_STALE_REASONS.get(status or "")
+    if reason:
+        return {"stale": True, "stale_reason": reason}
+    if not last_backtest:
+        return {"stale": None, "stale_reason": None}
+    try:
+        lb = last_backtest if hasattr(last_backtest, "tzinfo") else _dt.fromisoformat(str(last_backtest).replace("Z", "+00:00"))
+        if lb.tzinfo is None:
+            lb = lb.replace(tzinfo=_tz.utc)
+    except (ValueError, TypeError):
+        return {"stale": None, "stale_reason": None}
+    if (now - lb).total_seconds() > TUNING_STALE_HOURS * 3600:
+        return {"stale": True, "stale_reason": f"older_than_{TUNING_STALE_HOURS}h"}
+    return {"stale": False, "stale_reason": None}
+
 
 def _get_backtest_tuning_state(
     category: Optional[str] = None,
@@ -1117,7 +1198,7 @@ def _get_backtest_tuning_state(
         cur = conn.cursor()
         query = (
             "SELECT category, target_market, tuned_lag_hours, tuned_sensitivity, "
-            "       confidence, sample_count, last_backtest "
+            "       confidence, sample_count, last_backtest, status, stale_since "
             "FROM market_global.backtest_tuning WHERE 1=1"
         )
         params: List[Any] = []
@@ -1154,15 +1235,9 @@ def _get_backtest_tuning_state(
                 last_backtest = last_backtest.isoformat()
             # [2026-07-20 RCA T6] 48h 초과 스테일 플래그 — vix×us 동결(13일 방치)이
             # 외부 감사에서야 발견된 재발 방지 (verification_report §5)
-            stale = None
-            if last_backtest:
-                try:
-                    _lb = _dt.fromisoformat(str(last_backtest).replace("Z", "+00:00"))
-                    if _lb.tzinfo is None:
-                        _lb = _lb.replace(tzinfo=_tz.utc)
-                    stale = (_now - _lb).total_seconds() > 48 * 3600
-                except (ValueError, TypeError):
-                    stale = None
+            # [2026-10-28 KD6(a)] + backtester 정지 표기(status) — 규칙은 tuning_staleness 한 곳
+            _st = tuning_staleness(last_backtest, row["status"], _now)
+            stale = _st["stale"]
             if stale:
                 stale_count += 1
                 logger.warning("[tuning] stale cell (>48h): %s→%s last_backtest=%s",
@@ -1176,6 +1251,8 @@ def _get_backtest_tuning_state(
                 "sample_count": _safe_int(row["sample_count"]),
                 "last_backtest": last_backtest,
                 "stale": stale,
+                "stale_reason": _st["stale_reason"],
+                "stale_since": row["stale_since"],
                 "lifecycle_state": lifecycle_map.get(
                     (row["category"], row["target_market"])
                 ),
@@ -1186,18 +1263,13 @@ def _get_backtest_tuning_state(
             "meta": {
                 "total_entries": len(entries),
                 "stale_entries": stale_count,
-                "stale_definition": "last_backtest older than 48h",
+                "stale_definition": (f"stale = the backtester stopped re-tuning this cell (status stale_deprecated: "
+                                     f"the cell is DEPRECATED so its predictions are excluded from the backtest; "
+                                     f"stale_no_sample: no public resolved predictions in the window) or "
+                                     f"last_backtest older than {TUNING_STALE_HOURS}h. The engine still uses "
+                                     f"a stale cell's last tuned values at runtime."),
                 "source": "backtest_tuning_table",
-                "interpretation": (
-                    "Each entry shows how our system auto-tuned lag_hours and sensitivity "
-                    "based on real backtest results. confidence (v2, 2026-07) = Wilson 95% "
-                    "lower bound of the cell's hit rate, normalized against the 3-class "
-                    "random baseline (0.333), scaled by sample maturity (n/300, cap 1.0) — "
-                    "values near 0 mean no statistically-backed skill yet, NOT missing data. "
-                    "(v1 was min(1, n/100): a sample-count proxy that saturated every cell "
-                    "at 1.000 — replaced because it carried zero information.) Values before "
-                    "the next backtest cycle may still show the saturated v1 constant."
-                ),
+                "interpretation": INTERPRETATION["get_backtest_tuning_state"],
             },
         }
     except Exception as exc:
@@ -1213,6 +1285,15 @@ def _get_backtest_tuning_state(
 # ---------------------------------------------------------------------------
 # P0 Tool 3: get_monthly_accuracy_trend — Layer B (월별 성과 시계열)
 # ---------------------------------------------------------------------------
+
+_MONTHLY_CELL_DEFINITION = (
+    "monthly hit rate of macro-category regime calls vs a majority-class baseline from the same month's resolutions")
+_MONTHLY_BASELINE_NOTE = (
+    "A point carries majority_class_baseline and accuracy_cell (value, baseline, skill, status) only when the "
+    "baseline was computed by the backtester from the same resolutions as its accuracy (since the 2026-10-01 "
+    "label-definition change; judge_version names the judging cohort). Earlier months were judged under the "
+    "legacy labels and have no baseline, so their accuracy is withheld (null with accuracy_status: no_baseline).")
+
 
 def _get_monthly_accuracy_trend(
     category: Optional[str] = None,
@@ -1244,7 +1325,8 @@ def _get_monthly_accuracy_trend(
     try:
         cur = conn.cursor()
         query = (
-            "SELECT category, target_market, lag_bucket, accuracy, sample_count, month, updated_at "
+            "SELECT category, target_market, lag_bucket, accuracy, sample_count, month, updated_at, "
+            "       baseline_majority, baseline_n, judge_version "
             "FROM market_global.backtest_results "
             "WHERE month IS NOT NULL AND month != 'all'"
         )
@@ -1259,16 +1341,32 @@ def _get_monthly_accuracy_trend(
 
         rows = cur.execute(query, params).fetchall()
 
+        # [2026-10-28 카나리 J-03 · KD5] 월별 다수군 기준선 — backtester 가 accuracy 와 같은 표본에서 저장한다.
+        #   기준선 표본 수 ≠ sample_count 면(다른 실행이 쓴 값) 붙이지 않는다 — 모집단이 다른 기준선은 오독을 만든다.
+        #   기준선 없는 포인트(2026-10-01 라벨 전환 이전 달 등)는 외부 변환(accuracy_metric)이 accuracy 를 null 로 가린다.
+        from oneqaz_trading_mcp.accuracy_metric import metric_object
         trend: List[Dict[str, Any]] = []
+        n_baselined = 0
         for row in rows:
-            trend.append({
+            acc = _safe_float(row["accuracy"])
+            n = _safe_int(row["sample_count"])
+            pt: Dict[str, Any] = {
                 "month": row["month"],
                 "category": row["category"],
                 "target_market": row["target_market"],
                 "lag_bucket": row["lag_bucket"],
-                "accuracy": _safe_float(row["accuracy"]),
-                "sample_count": _safe_int(row["sample_count"]),
-            })
+                "accuracy": acc,
+                "sample_count": n,
+            }
+            base = _safe_float(row["baseline_majority"])
+            if base is not None and _safe_int(row["baseline_n"]) == n:
+                n_baselined += 1
+                pt["majority_class_baseline"] = base
+                pt["judge_version"] = row["judge_version"]
+                pt["accuracy_cell"] = metric_object(
+                    metric="hit_rate", definition=_MONTHLY_CELL_DEFINITION, window=f"month {row['month']}",
+                    n=n, value=acc, majority=base)
+            trend.append(pt)
 
         months_available = sorted({r["month"] for r in trend}) if trend else []
         data_collection_started = months_available[0] if months_available else None
@@ -1289,6 +1387,8 @@ def _get_monthly_accuracy_trend(
             "trend": trend,
             "meta": {
                 "total_points": len(trend),
+                "points_with_baseline": n_baselined,
+                "baseline_note": _MONTHLY_BASELINE_NOTE,
                 "months_available": months_available,
                 "months_covered_count": len(months_available),
                 "data_collection_started": data_collection_started,
@@ -1309,14 +1409,7 @@ def _get_monthly_accuracy_trend(
                     "are frozen at their last computation; from 2026-10 only post-change "
                     "resolutions are counted. The two eras are not comparable."
                 ),
-                "interpretation": (
-                    "Monthly accuracy evolution. data_collection_started marks when the "
-                    "evaluation pipeline began recording outcomes — months before this date "
-                    "have no data (no backfill available, not a gap). For long-horizon "
-                    "validation, wait for more months or use accuracy_ema from "
-                    "get_prediction_accuracy (which covers the full collection window). "
-                    "See methodology_note before treating trends as model improvement."
-                ),
+                "interpretation": INTERPRETATION["get_monthly_accuracy_trend"],
             },
         }
     except Exception as exc:
@@ -1439,14 +1532,7 @@ def _get_news_leading_indicator_performance(
                     "market_id_original": market_id,
                     "min_sample_count": min_sample_count,
                     "source_table": "news/external_context.db::event_leading_scores",
-                    "interpretation": (
-                        "Row inventory only: which (event_type, news_type) groupings the news "
-                        "pipeline has accumulated, and how many samples each holds. "
-                        "The underlying lead/score metrics are withheld while the calculation "
-                        "method is under audit — they are not evidence of predictive or "
-                        "anticipatory capability. "
-                        "Pass market_id=None to see cross-market groupings."
-                    ),
+                    "interpretation": INTERPRETATION["get_news_leading_indicator_performance"],
                     "withheld_fields": list(NEWS_LEAD_METRIC_FIELDS),
                 },
             }
@@ -1577,13 +1663,7 @@ def _get_news_causality_breakdown(
                     "market_id": mid_normalized,
                     "market_id_original": market_id,
                     "source_table": "news/external_context.db::news_causality_analysis",
-                    "interpretation": (
-                        "Counts of news items by the pipeline's internal label: 'anticipated' "
-                        "(matched to a scheduled/calendar event) vs 'surprise' (no such match). "
-                        "These are pipeline labels, not validated classifications — the labelling "
-                        "rule and the lead/anticipation metrics behind it are under audit and are "
-                        "withheld from this response."
-                    ),
+                    "interpretation": INTERPRETATION["get_news_causality_breakdown"],
                     "withheld_fields": list(NEWS_CAUSALITY_METRIC_FIELDS),
                 },
             }
@@ -1789,6 +1869,11 @@ def _get_feature_governance_state(
         out: Dict[str, Any] = {
             "features": features_page,
             "status_summary": status_counts,
+            # [2026-10-28 카나리 J-01 B · KD2] 요약 문장의 '검증 중 N개' 는 status_summary − 동결분이다 — 그 근거 값을
+            #   같은 응답에 싣는다(종전엔 동결분이 meta.frozen_feature_types 안 by_status 로만 있어 대조가 안 됐다).
+            **({"status_summary_frozen": {st: governance_frozen_status_count(frozen_summary, st) for st in status_counts},
+                "status_summary_live": {st: n - governance_frozen_status_count(frozen_summary, st)
+                                        for st, n in status_counts.items()}} if frozen_summary else {}),
             **trunc,
             "meta": {
                 "total_features": len(features),
@@ -2014,17 +2099,7 @@ def _get_structure_calibration(
                         "calibration[] is a page; total_available is the whole-set count. "
                         "baseline, total_entries and total_samples are whole-set."
                     ),
-                    "interpretation": (
-                        "Level 2 (ETF/basket/sector) prediction calibration. Each row shows "
-                        "hit_rate_ema (EMA hit rate) per (market, group, interval, regime_bucket). "
-                        "avg_return_ema is exponentially-weighted average return. "
-                        "CAUTION: hit_rate_ema alone is NOT evidence of edge. This is a 3-class "
-                        "problem whose majority-class baseline is ~38-53%; judge against "
-                        "`baseline.skill_pp` (accuracy minus majority-class baseline), not the "
-                        "raw rate. Many cells have sample_count 1-5, where hit_rate_ema is 0 or 1 "
-                        "by construction. As of 2026-09-18 the measured skill is NEGATIVE in all "
-                        "three markets (see baseline)."
-                    ),
+                    "interpretation": INTERPRETATION["get_structure_calibration"],
                 },
             }
     except Exception as exc:
@@ -2137,13 +2212,15 @@ def _get_structure_validation_history(
                     ),
                 },
                 "meta": {
-                    "total_days": len(history),
+                    # [2026-10-18 첫접촉 T6] 행 = (시장, 날짜). 종전 total_days=len(history) 는 3시장이면
+                    #   90일 × 3 = 270 을 '일' 로 셌다 → 행 수·고유 날짜 수·시장 수를 따로 싣는다.
+                    "total_days": len({h["date"] for h in history}),
+                    "total_rows": len(history),
+                    "markets_count": len({h["market_id"] for h in history}),
+                    "row_unit": "one row per (market_id, date)",
                     "market_id": mid_norm,
                     "source_table": "structure_learning.db::structure_validation_history",
-                    "interpretation": (
-                        "Daily Level 2 prediction validation history. Use to verify sustained "
-                        "performance over time. No degradation = consistent edge."
-                    ),
+                    "interpretation": INTERPRETATION["get_structure_validation_history"],
                 },
             }
     except Exception as exc:
@@ -2204,6 +2281,82 @@ def _query_per_symbol_leaderboard(
     except Exception as exc:
         logger.warning("per-symbol PG query failed for %s: %s", market_id, exc)
         return []
+
+
+# [2026-11-02 노출 표면 P2] explain_decision(include=...) — 추가 섹션 이름과 종전 도구의 출처
+_EXPLAIN_INCLUDES = ("history", "feedback", "roles")
+
+
+def _explain_includes(market_id: str, symbol: str, include: List[str]) -> Dict[str, Any]:
+    """include 섹션 조립 — 종전 get_signal_detail(history·feedback)·get_role_analysis(roles)의 로더를 그대로 쓴다.
+    섹션 하나가 실패해도 그 섹션만 오류 객체로 남긴다(설명 본문은 그대로)."""
+    from oneqaz_trading_mcp.tools.signals import _get_coin_signal_detail, _get_role_analysis
+    out: Dict[str, Any] = {}
+    if "history" in include or "feedback" in include:
+        d = _get_coin_signal_detail(market_id=market_id, coin=symbol, interval="combined")
+        if not isinstance(d, dict) or d.get("error"):
+            err = {k: d.get(k) for k in ("error", "error_code", "reason") if k in d} if isinstance(d, dict) else {}
+            for sec in ("history", "feedback"):
+                if sec in include:
+                    out[sec] = err or {"error": True, "reason": "signal detail unavailable"}
+        else:
+            if "history" in include:
+                out["history"] = {"interval": d.get("interval"), "latest_signal": d.get("latest_signal"),
+                                  "recent_history": d.get("recent_history")}
+            if "feedback" in include:
+                out["feedback"] = d.get("pattern_feedback")
+    if "roles" in include:
+        r = _get_role_analysis(market_id=market_id, coin=symbol)
+        if not isinstance(r, dict) or r.get("error"):
+            out["roles"] = ({k: r.get(k) for k in ("error", "error_code", "reason") if k in r}
+                            if isinstance(r, dict) else {"error": True})
+        else:
+            out["roles"] = {k: r[k] for k in ("roles", "role_intervals", "role_intervals_note", "hierarchy",
+                                              "combined", "gaps", "meta") if k in r}
+    return out
+
+
+async def explain_decision_impl(market_id: str, symbol: str, include: Optional[List[str]] = None) -> Dict[str, Any]:
+    """explain_decision 본문 — 숨김 별칭 get_signal_detail·get_role_analysis(외부 주체)도 이것을 부른다."""
+    from oneqaz_trading_mcp.tools.next_actions import for_explain_decision
+    from oneqaz_trading_mcp.tools.followup_questions import fq_explain_decision
+    inc = [x for x in (include or []) if x in _EXPLAIN_INCLUDES]
+
+    # [2026-07-08] wrap(내레이션 포함)까지 스레드로 (daily_brief 와 동일 패턴)
+    def _build():
+        result = _explain_decision(
+            market_id=market_id,
+            symbol=symbol,
+        )
+        if inc and isinstance(result, dict) and not result.get("error"):
+            result["included"] = _explain_includes(market_id, symbol, inc)
+        return wrap_tool_response(
+            result, "trust_layer",
+            _ai_summary_explain, _user_summary_explain,
+            next_actions_fn=for_explain_decision,
+            followup_questions_fn=fq_explain_decision,
+            narrative_context="explain_decision",
+        )
+
+    return await asyncio.to_thread(_build)
+
+
+# [2026-11-02 노출 표면 P0] GLOBAL 풀의 합성 출처 — global_synthesizer.py 가 쓰는 source_type 두 값.
+_GLOBAL_SYNTHETIC_SOURCE_TYPES = frozenset({"synthesized", "fallback"})
+
+
+def _leaderboard_external_view(data: Dict[str, Any]) -> Dict[str, Any]:
+    """외부 주체가 받는 리더보드 모양(합성 행 제외) — 외부 요약 문장을 같은 수치로 만들 때 쓴다."""
+    meta = dict(data.get("meta") or {})
+    ext_meta = meta.pop("_external", None) or {}
+    for k, v in ext_meta.items():
+        if v is None:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    ext = data.get("_external") or {}
+    return {**{k: v for k, v in data.items() if k != "_external"},
+            "leaderboard": ext.get("leaderboard", data.get("leaderboard")), "meta": meta}
 
 
 def _get_strategy_leaderboard(
@@ -2279,6 +2432,9 @@ def _get_strategy_leaderboard(
                 "volatility_accuracy",
                 "description",
                 "created_at",
+                # [2026-11-02 노출 표면 P0] 합성 판별용 — 응답에는 synthetic·synthesis_source 로만 나간다
+                "source_type",
+                "meta",
             ):
                 if opt in cols:
                     select_cols.append(opt)
@@ -2315,21 +2471,36 @@ def _get_strategy_leaderboard(
             params.append(top_n)
 
             rows = conn.execute(query, params).fetchall()
-            # synthesizer 가 사용하는 sentinel/default win_rate 값.
-            # 이 값들은 실측이 아니라 padding 일 가능성이 매우 높음 (실측 ratio: ~2%만 비-sentinel).
-            _SENTINEL_WIN_RATES = {0.0, 0.4, 0.5, 1.0}
+            # [2026-11-02 노출 표면 P0] 합성 판별 — 종전 승률 sentinel 휴리스틱({0, 0.4, 0.5, 1.0})을 쓰는 대신
+            #   쓴 쪽이 남긴 출처로 가른다. 유일한 writer rl_pipeline/strategy/global_synthesizer.py 가 GLOBAL 행을
+            #   source_type='synthesized'(meta.source = median_synthesis | template_fill) 또는 'fallback' 으로만 쓴다:
+            #     median_synthesis = 같은 레짐 전략 N개 승률의 중앙값 — 이 행의 trades_count 는 거래 수가 아니라 전략 수 N
+            #     template_fill    = 데이터 0건 칸의 템플릿(승률 0.0 자리표시)
+            #     fallback         = 거래 이력 없는 폴백(승률 0.0 하드코딩)
+            #   셋 다 이 행 자체의 측정 승률이 아니다. source_type 이 비어 있으면 합성으로 본다(fail-closed).
+            #   외부(free·pro) 응답에서는 합성 행을 뺀다 — 내부 주체는 행을 유지하고 synthetic=true 로 받는다.
             leaderboard: List[Dict[str, Any]] = []
             synthesized_count = 0
             for row in rows:
                 entry = dict(row)
+                src_type = entry.pop("source_type", None)
+                row_meta = entry.pop("meta", None)
+                if isinstance(row_meta, str):
+                    try:
+                        row_meta = json.loads(row_meta)
+                    except ValueError:
+                        row_meta = None
+                is_synth = src_type is None or str(src_type) in _GLOBAL_SYNTHETIC_SOURCE_TYPES
+                entry["synthetic"] = is_synth
+                entry["win_rate_is_synthesized"] = is_synth
+                if is_synth:
+                    synthesized_count += 1
+                    entry["synthesis_source"] = ((row_meta or {}).get("source") if isinstance(row_meta, dict)
+                                                 else None) or src_type
                 wr = entry.get("win_rate")
                 tc = entry.get("trades_count")
-                if wr is not None:
-                    is_synth = float(wr) in _SENTINEL_WIN_RATES
-                    entry["win_rate_is_synthesized"] = is_synth
-                    if is_synth:
-                        synthesized_count += 1
-                if wr is not None and tc is not None:
+                # 합성 행의 trades_count 는 거래 수가 아니다(median = 전략 수) — 신뢰구간을 붙이지 않는다.
+                if wr is not None and tc is not None and not is_synth:
                     try:
                         ci = _wilson_ci_95(float(wr), int(tc))
                         if ci is not None:
@@ -2339,6 +2510,7 @@ def _get_strategy_leaderboard(
                 leaderboard.append(entry)
 
             measured_count = len(leaderboard) - synthesized_count
+            measured_rows = [e for e in leaderboard if not e.get("synthetic")]
 
             per_symbol_rows: List[Dict[str, Any]] = []
             if include_per_symbol:
@@ -2369,20 +2541,26 @@ def _get_strategy_leaderboard(
                     "baseline_win_rate": 0.5,
                     "source_table": "learning_strategies/_global_predictions.db::global_strategies (PG: rl_pipeline)",
                     "per_symbol_source": _PG_PARTITION_BY_MARKET.get(market_id.lower()),
-                    "interpretation": (
-                        "Two views: (1) `leaderboard` = GLOBAL pool synthesized from per-symbol strategies "
-                        "via median (each row's `win_rate_is_synthesized` flags synthesizer defaults). "
-                        "(2) `per_symbol_leaderboard` = real measurements from rl_pipeline.strategies_{m} "
-                        "partition with sentinel win_rate (0.4/0.5/1.0) excluded. Use per-symbol for "
-                        "edge verification, GLOBAL for pattern existence evidence. Ranked by profit_factor. "
-                        "win_rate_ci_95 is Wilson score 95% CI."
-                    ),
+                    "interpretation": INTERPRETATION["get_strategy_leaderboard"],
                     "_caveat": (
                         f"{synthesized_count}/{len(leaderboard)} GLOBAL entries have synthesized win_rate. "
                         "Treat synthesized rows as 'pattern existence evidence', not 'edge measurement'. "
                         "Cross-reference with `per_symbol_leaderboard` for measured edges."
                     ) if synthesized_count > 0 else None,
+                    # [2026-11-02 노출 표면 P0] 외부 보기 — 합성 행을 뺀 수치
+                    "_external": {
+                        "total_entries": len(measured_rows),
+                        "synthesized_entries": None,
+                        "measured_entries": len(measured_rows),
+                        "synthesized_entries_withheld": synthesized_count,
+                        "_caveat": (
+                            f"{synthesized_count} GLOBAL entries were withheld: their win_rate is synthesized "
+                            "(median of other strategies' win rates, a template fill or a fallback), not measured "
+                            "on that row itself. Measured edges are in `per_symbol_leaderboard`."
+                        ) if synthesized_count > 0 else None,
+                    },
                 },
+                "_external": {"leaderboard": measured_rows},
             }
         finally:
             try:
@@ -2446,6 +2624,20 @@ def _get_active_predictions(
 
             rows = conn.execute(query, params).fetchall()
 
+            # [2026-10-18 첫접촉 T4] 총량은 별도 COUNT — 종전 total_active=len(predictions) 는 LIMIT 20 을
+            #   '현재 20개' 로 단정했다(실측 미결 212).
+            count_q = """
+                SELECT COUNT(*) AS n FROM macro_regime_predictions
+                WHERE outcome IS NULL
+                  AND lifecycle_state_at_creation IS DISTINCT FROM 'DEPRECATED'
+            """
+            count_params: List[Any] = []
+            if target_market:
+                count_q += " AND target_market = ?"
+                count_params.append(_macro_target(target_market))
+            count_row = conn.execute(count_q, count_params).fetchone()
+            total_active = _safe_int(count_row["n"]) if count_row else len(rows)
+
             predictions = [
                 {
                     "source_category": row["source_category"],
@@ -2462,15 +2654,12 @@ def _get_active_predictions(
             return {
                 "predictions": predictions,
                 "meta": {
-                    "total_active": len(predictions),
+                    "total_active": total_active,
+                    "returned": len(predictions),
                     "limit": limit,
                     "target_market_filter": target_market,
                     "source_table": "global_predictions.db::macro_regime_predictions (outcome IS NULL)",
-                    "interpretation": (
-                        "Currently pending predictions waiting for validation. Shows that OneQAZ "
-                        "is actively making forecasts right now. Combined with get_prediction_accuracy "
-                        "this proves we don't just show past wins — we're on the record for future outcomes."
-                    ),
+                    "interpretation": INTERPRETATION["get_active_predictions"],
                 },
             }
     except Exception as exc:
@@ -2540,7 +2729,7 @@ def _get_macro_influence_map(
         try:
             for r in conn.execute(
                 "SELECT category, target_market, tuned_lag_hours, tuned_sensitivity, "
-                "confidence, sample_count FROM market_global.backtest_tuning "
+                "confidence, sample_count, last_backtest, status FROM market_global.backtest_tuning "
                 "WHERE sample_count >= ? AND tuned_lag_hours > 0",
                 (MIN_SAMPLES_FOR_TUNING,),
             ).fetchall():
@@ -2580,6 +2769,9 @@ def _get_macro_influence_map(
                         "source": "backtest_tuning",
                         "sample_count": int(t["sample_count"] or 0),
                         "confidence": _safe_float(t["confidence"]),
+                        # [2026-10-28 KD6(a)] 셀별 튜닝 시각·정지 표기(엔진은 stale 이어도 이 값을 쓴다)
+                        "tuned_at": t["last_backtest"],
+                        **tuning_staleness(t["last_backtest"], t["status"]),
                     }
                 else:
                     cell["effective"] = {
@@ -2587,6 +2779,8 @@ def _get_macro_influence_map(
                         "sensitivity": cell["sensitivity"],
                         "source": "static_prior",
                     }
+                # [2026-11-02 노출 표면 §8] 엔진이 실제로 쓰는 값(effective)은 internal 에만 — pro 는 처음 정한 가설 값만
+                cell["_tier_view"] = {"internal": {"effective": None}}
                 entry[tgt_market] = cell
         if entry:
             serialized[category] = entry
@@ -2602,19 +2796,18 @@ def _get_macro_influence_map(
             "values_kind": "static_prior",
             "effective_status": effective_status,
             "effective_tuned_cells": f"{n_tuned}/{n_cells}",
-            "interpretation": (
-                "Causal hypothesis map: each macro category (bonds, forex, vix, etc.) mapped to "
-                "a target market with lag_hours (time to propagate) and sensitivity (strength "
-                "0-1). Top-level lag_hours/sensitivity are OneQAZ's pre-defined STATIC PRIOR "
-                "values. Each cell's `effective` block is what the engine actually uses at "
-                "runtime: the backtest_tuning value whenever the cell passes the tuning gate "
-                "(enough samples and a positive tuned lag), otherwise the static prior. "
-                "meta.effective_tuned_cells shows how many cells are tuned."
-            ),
+            "interpretation": INTERPRETATION["get_macro_influence_map"],
             "related_tools": [
                 "get_backtest_tuning_state (to see runtime calibration)",
                 "get_prediction_accuracy (to see accuracy per category)",
             ],
+            # [2026-11-02 노출 표면 §8] internal 미만 보기 — 엔진 실제 값·튜닝 도구 언급 없이 가설 값만
+            "_tier_view": {"internal": {
+                "effective_status": None,
+                "effective_tuned_cells": None,
+                "related_tools": ["get_prediction_accuracy (to see accuracy per category)"],
+                "interpretation": INTERPRETATION["get_macro_influence_map.hypothesis_only"],
+            }},
         },
     }
 
@@ -2628,10 +2821,13 @@ def _get_macro_influence_map(
 # ---------------------------------------------------------------------------
 
 def _build_signal_narrative(sig: Dict[str, Any]) -> str:
-    """시그널 dict를 사용자 친화 텍스트로 변환."""
+    """시그널 dict를 사용자 친화 텍스트로 변환.
+
+    [2026-10-18 첫접촉 D4] 행동 라벨(BUY/SELL/HOLD)을 문장에 쓰지 않는다 — 점수·bias(±0.1)·
+    미보정 신뢰도·패턴·인터벌 간 부호 일치도만 서술한다.
+    """
     if not sig or sig.get("_error"):
         return "Signal data not available."
-    action = (sig.get("action") or "unknown").lower()
     score = _safe_float(sig.get("signal_score"))
     confidence = _safe_float(sig.get("confidence"))
     pattern = sig.get("pattern_type") or ""
@@ -2645,18 +2841,22 @@ def _build_signal_narrative(sig: Dict[str, Any]) -> str:
         if isinstance(stage2, dict):
             alignment = _safe_float(stage2.get("alignment"))
 
-    parts = [f"Action: {action.upper()} (score={score:.3f}, confidence={confidence:.0%})."]
+    parts = [
+        f"Signal score {score:+.3f} (bias {_to_bias(score)}; ±{_BIAS_THRESHOLD} rule), "
+        f"raw confidence {confidence:.0%} (uncalibrated)."
+    ]
     if pattern:
-        parts.append(f"Pattern: {pattern.replace('_', ' ')}.")
+        # [2026-10-20 첫접촉 P2b] 엔진 enum 을 단어로 풀면("strong downtrend") 점수 옆 강도 수식어로 읽힌다 — 원형 그대로 인용
+        parts.append(f"Pattern label (engine enum): '{pattern}'.")
     if cond and cond != pattern:
-        parts.append(f"Market condition: {cond}.")
+        parts.append(f"Market condition label: {cond}.")
     if isinstance(trace, dict):
         if abs(alignment) < 0.2:
-            parts.append("Multi-timeframe disagreement (alignment near 0) — direction unclear.")
+            parts.append("Interval roles disagree in sign (alignment near 0).")
         elif alignment > 0.5:
-            parts.append("Strong multi-timeframe alignment supporting the signal.")
+            parts.append(f"Interval roles mostly agree in sign with the combined score (alignment {alignment:+.2f}).")
         elif alignment < -0.5:
-            parts.append("Strong multi-timeframe alignment against the signal — caution.")
+            parts.append(f"Interval roles mostly oppose the combined score's sign (alignment {alignment:+.2f}).")
     return " ".join(parts)
 
 
@@ -2670,48 +2870,31 @@ def _build_decisions_meta(decisions: List[Dict[str, Any]], signal: Dict[str, Any
     if count > 0:
         return {
             "count": count,
-            "reason": "recent_trades_present",
-            "interpretation": (
-                f"System executed {count} recent trade decisions for this symbol. "
-                "Each entry shows the decision (buy/sell/hold), thompson_score, and reason."
-            ),
+            "reason": "recent_simulated_executions_present",
+            "interpretation": INTERPRETATION["build_decisions_meta"].format(count=count),
         }
 
-    # 빈 경우 — signal action에 따라 의미 부여
-    sig_action = (signal or {}).get("action", "") if isinstance(signal, dict) else ""
-    sig_action = (sig_action or "").lower()
-
-    if sig_action == "hold":
-        reason = "no_trade_consistent_with_hold_signal"
-        # [2026-08-11-r1] hold 라벨과 체결의 관계를 정확히 서술 — 실행 엔진은 라벨이
-        # 아니라 점수 기반 후보 경로를 쓰므로, hold 라벨이어도 점수가 충분하면 매수될 수
-        # 있다 (모순 서사 방지: 종전 문구는 'hold = 무거래 보장'으로 읽혔음).
-        interp = (
-            "No recent trade decisions for this symbol. The current signal label is 'hold'. "
-            "Note that entries in this system are score-driven rather than label-driven: a "
-            "'hold'-labeled signal with a sufficient score can still enter the buy-candidate "
-            "path, so the hold label alone does not guarantee absence of trades — here, no "
-            "entry/exit condition happened to be met. This is normal for sideways or "
-            "consolidation markets."
-        )
-    elif sig_action in ("buy", "sell"):
-        reason = "signal_present_no_trade_executed"
-        interp = (
-            f"Signal is '{sig_action}' but no recent trade was executed. "
-            "Possible reasons: position limit reached, risk gate triggered, "
-            "Thompson sampling weighted the signal too low, or signal too recent. "
-            "Check positions/limits before assuming an issue."
-        )
-    elif not sig_action:
+    # 빈 경우 — [2026-10-18 첫접촉 D4] 신호 행동 라벨 대신 점수·bias 로 의미 부여
+    sig = signal if isinstance(signal, dict) else {}
+    score = sig.get("signal_score")
+    if score is None:
         reason = "no_signal_data"
-        interp = "No signal data found for this symbol; cannot interpret decision absence."
+        interp = "No signal data found for this symbol; the absence of executions cannot be interpreted."
     else:
-        reason = "no_recent_activity"
+        reason = "no_recent_simulated_execution"
+        # [2026-08-11-r1] 라벨과 체결의 관계 — 실행 경로는 라벨이 아니라 점수·게이트로 움직인다.
         interp = (
-            f"No recent trade decisions for this symbol. Current signal action: '{sig_action}'."
+            f"No recent simulated execution for this symbol. Latest signal score "
+            f"{_safe_float(score):+.3f} (bias {_to_bias(score)}). The paper-trading engine is "
+            "score-driven and gated (position limits, risk gates, Thompson sampling weight, signal "
+            "age), so a non-zero score does not imply an execution and an empty log is normal."
         )
 
     return {"count": 0, "reason": reason, "interpretation": interp}
+
+
+# [2026-10-18 첫접촉 D4] 시뮬 체결 로그의 decision 값 → 사건명 — 정본은 mcps.compliance.execution_event.
+_execution_event = _compliance_execution_event
 
 
 def _build_historical_narrative(
@@ -2739,15 +2922,16 @@ def _build_historical_narrative(
         f"symbols sharing this combo — not this symbol's own record): "
         f"{hits} hits, hit_rate={hit_rate * 100:.1f}%, avg_profit={avg_p:+.2f}%."
     ]
+    # [2026-10-18 첫접촉 D4] 등급은 측정 결과 서술만 — '따르라/주의하라' 같은 행동 함의 제거.
     cls = _classify_history(pattern)
     if cls == "untrusted":
-        parts.append("Sample below trust threshold (n<10) — treat as directional only.")
+        parts.append("Pooled sample below the trust threshold (n<10) — no history class assigned.")
     elif cls == "positive":
-        parts.append("Historically positive — supports following the signal.")
+        parts.append("Pooled history class: positive (hit rate ≥ 60% and avg profit > 0).")
     elif cls == "weak":
-        parts.append("Historically weak — caution warranted.")
+        parts.append("Pooled history class: weak (hit rate < 40% or avg profit < 0).")
     else:
-        parts.append("Mixed history — neutral.")
+        parts.append("Pooled history class: mixed.")
     return " ".join(parts)
 
 
@@ -2800,16 +2984,14 @@ def _build_news_narrative(news: List[Dict[str, Any]]) -> str:
         parts.append("Lead time data not available for these events in this market.")
     parts.append(
         "The news-causality classification is UNVERIFIED (method under audit) — "
-        "do not cite it as evidence for this symbol; it is not used in overall_recommendation."
+        "do not cite it as evidence for this symbol; it is not used in overall_assessment."
     )
     return " ".join(parts)
 
 
-# [2026-10-07 ANS-001] '강한' 신호 강도 임계 — combined |signal_score| 기준.
-# 실측(2026-10-07, 시장별 최근 combined 4만 행): buy 행 |score| p50 0.13~0.17 · p75 0.20~0.25
-# (coin 0.21 / kr 0.25 / us 0.20). 3시장 공통 p75 하한인 0.20 을 '강함' 으로 둔다.
-# raw confidence 는 0.70~0.74 에 몰려 변별력이 없어 강도 판정에 쓰지 않는다(basis 에만 노출).
-_STRONG_SCORE_ABS = 0.20
+# [2026-10-18 첫접촉 D4 — 사용자 승인] 종전 '강한' 임계(_STRONG_SCORE_ABS 0.20)와 verdict(STRONG_/WEAK_/
+#   WAIT_SIDEWAYS/UNCLEAR)는 폐기했다. 점수 크기를 '강함' 으로 번역하면 순위가 적중 신뢰도처럼 읽힌다
+#   (09-18 감사: 점수 역단조). 판정 대신 점수·bias·과거 등급·실행 사실을 나란히 싣는다.
 
 
 def _latest_decision(decisions: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2819,127 +3001,105 @@ def _latest_decision(decisions: List[Dict[str, Any]]) -> Dict[str, Any]:
     d = decisions[0] or {}
     decision = str(d.get("decision") or "").lower()
     reason = str(d.get("reason") or "")
-    # '이미 보유 중 (추매 불가)' — hold 결정 중 '보유 중이라 추가 매수 안 함' 을 구분한다.
-    holding = decision == "hold" and ("보유" in reason or "holding" in reason.lower())
+    event = _execution_event(decision, reason)
     return {
         "decision": decision or None,
+        "event": event,
         "reason": reason or None,
         "timestamp": d.get("timestamp"),
-        "already_holding": holding,
+        "already_holding": event == "already_holding",
     }
 
 
-def _build_overall_recommendation(
+_EXEC_TEXT = {
+    "position_opened": "The latest simulated execution for this symbol opened a paper position.",
+    "position_closed": "The latest simulated execution for this symbol closed a paper position.",
+    "already_holding": (
+        "A paper position is already open — the latest simulated execution log row records "
+        "no additional position."
+    ),
+    "no_new_trade": "The latest simulated execution log row records no position change.",
+    None: "No recent simulated execution for this symbol.",
+}
+
+
+def _build_overall_assessment(
     signal: Dict[str, Any],
     decisions: List[Dict[str, Any]],
     news: List[Dict[str, Any]],
     historical_pattern: Optional[Dict[str, Any]] = None,
     market_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """신호·결정·과거 결과를 결합한 verdict.
+    """점수·bias·과거 등급·실행 사실을 한데 모은 서술(판정 아님).
 
-    [2026-10-07 ANS-001] 종전 판정은 `action=='buy' and len(decisions)>0` 이면 STRONG_BUY 였다.
-    decision 값을 보지 않아 '이미 보유 중 (추매 불가)' hold 결정만 있어도 "The system is actively
-    buying — high conviction" 을 냈고(ETH/NVDA/AAPL 실호출), historical 이 weak(39.6%, −0.34%)
-    여도 STRONG 이었다. meta.interpretation 이 이 verdict 를 그대로 인용하라고 안내하므로
-    면책 문구가 붙어도 사실이 아닌 문장이 사용자에게 닿았다.
-
-    규칙:
-      - STRONG_{BUY,SELL} = 방향 신호 + |score| ≥ _STRONG_SCORE_ABS + historical 'positive'
-        (같은 판정 함수 _classify_history — narrative 와 verdict 가 갈리지 않는다).
-        그 외 방향 신호는 WEAK_{BUY,SELL} 이며 text 가 어느 다리가 비었는지 말한다.
-      - "buying/selling" 같은 실행 서술은 최근 결정이 실제로 buy/sell 일 때만 쓴다.
-        보유 중 hold 는 사실대로 "Already holding — no additional buy".
-      - 뉴스는 verdict 에 쓰지 않는다 — 종목 필터 없는 시장 전체 뉴스이고 파이프라인이
-        UNVERIFIED 다(NEWS-001). 종전 WAIT_NEWS 분기는 이 뉴스가 결정했다 → WAIT_SIDEWAYS 로 흡수.
-      - basis 에 판정 입력을 전부 싣는다 — 외부 검증자가 같은 모순을 자동 검출할 수 있게.
+    [2026-10-18 첫접촉 D4] 종전 `overall_recommendation{verdict,text,basis}` 를 대체한다.
+      - bias = to_bias(signal_score), ±0.1 — 판정 원장 UP/DOWN 과 같은 규칙.
+      - 과거 등급은 _classify_history 그대로(narrative 와 갈리지 않는다, ANS-001).
+      - 실행 사실은 결정 로그에 있는 것만, 행동 단어 없이 사건명(_execution_event)으로.
+      - 뉴스는 쓰지 않는다 — 종목 필터 없는 시장 범위 뉴스이고 UNVERIFIED 다(NEWS-001).
+        `news` 인자는 호출부 호환·뉴스 무영향 회귀 검사용으로만 받는다.
+      - evidence_basis 에 입력을 전부 싣는다 — 외부 검증자가 서술과 입력의 모순을 자동 검출할 수 있게.
     """
+    del news
     sig = signal if isinstance(signal, dict) else {}
-    sig_action = (sig.get("action") or "").lower()
     score = sig.get("signal_score")
     try:
         score_f = float(score) if score is not None else None
     except (TypeError, ValueError):
         score_f = None
+    bias = _to_bias(score_f)
     cal = None
     try:
         from oneqaz_trading_mcp.confidence_calibration import calibrated_confidence
         cal = calibrated_confidence(market_id, "combined", sig.get("confidence"))
     except Exception:
+        logger.warning("[explain_decision] calibrated_confidence 실패 — %s", market_id, exc_info=True)
         cal = None
 
     dec = _latest_decision(decisions)
-    decision = dec.get("decision")
+    event = dec.get("event")
     hist_cls = _classify_history(historical_pattern)
     hp = historical_pattern or {}
 
-    strong_score = score_f is not None and abs(score_f) >= _STRONG_SCORE_ABS
-    history_ok = hist_cls == "positive"
-
-    # 실행 사실 서술 (verdict 와 독립 — 결정 로그에 있는 것만 말한다)
-    if decision == "buy":
-        exec_txt = "The system's latest decision for this symbol was a paper BUY."
-    elif decision == "sell":
-        exec_txt = "The system's latest decision for this symbol was a paper SELL."
-    elif dec.get("already_holding"):
-        exec_txt = "Already holding — no additional buy (the latest decision was hold: position already open)."
-    elif decision == "hold":
-        exec_txt = "The latest decision was hold — no new trade executed."
-    else:
-        exec_txt = "No recent trade decision for this symbol."
-
     hist_txt = {
-        "positive": "Historical outcomes for this signal type are positive",
-        "weak": "Historical outcomes for this signal type are weak — caution warranted",
-        "mixed": "Historical outcomes for this signal type are mixed (neutral)",
-        "untrusted": "Historical sample is below the trust threshold",
-        "none": "No historical outcome stats for this signal type yet",
+        "positive": "Pooled history for this signal type: positive",
+        "weak": "Pooled history for this signal type: weak",
+        "mixed": "Pooled history for this signal type: mixed",
+        "untrusted": "Pooled history sample is below the trust threshold (n<10)",
+        "none": "No pooled history stats for this signal type yet",
     }[hist_cls]
     if hist_cls in ("positive", "weak", "mixed") and hp:
         try:
             hist_txt += (
-                f" (pooled hit rate {float(hp.get('hit_rate') or 0) * 100:.1f}%, "
-                f"avg {float(hp.get('avg_profit_pct') or 0):+.2f}%, n={int(hp.get('sample_count') or 0)})"
+                f" (hit rate {float(hp.get('hit_rate') or 0) * 100:.1f}%, "
+                f"avg {float(hp.get('avg_profit_pct') or 0):+.2f}%, n={int(hp.get('sample_count') or 0)}, "
+                f"all symbols sharing this signal type)"
             )
         except (TypeError, ValueError):
             pass
     hist_txt += "."
-    score_txt = f"score {score_f:+.3f}" if score_f is not None else "score n/a"
 
-    if sig_action in ("buy", "sell"):
-        side = sig_action.upper()
-        if strong_score and history_ok:
-            verdict = f"STRONG_{side}"
-            lead = f"{side.title()} signal with a strong {score_txt} and supportive history."
-        else:
-            verdict = f"WEAK_{side}"
-            why = []
-            if not strong_score:
-                why.append(f"{score_txt} is below the strong threshold (|score| ≥ {_STRONG_SCORE_ABS})")
-            if not history_ok:
-                why.append("history does not confirm it")
-            lead = f"{side.title()} signal, but {' and '.join(why)}."
-        text = f"{lead} {hist_txt} {exec_txt}"
-    elif sig_action == "hold":
-        verdict = "WAIT_SIDEWAYS"
-        text = (
-            f"No directional signal (hold, {score_txt}). No clear edge — the research signal "
-            f"suggests waiting until a directional signal emerges. {exec_txt}"
-        )
+    if score_f is None:
+        lead = "Signal score not available."
     else:
-        verdict = "UNCLEAR"
-        text = "Insufficient signal data for a clear recommendation."
+        lead = f"Signal score {score_f:+.3f} (bias {bias}; ±{_BIAS_THRESHOLD} rule)."
+    text = (
+        f"{lead} {hist_txt} {_EXEC_TEXT.get(event, _EXEC_TEXT[None])} "
+        "These are measured inputs and past simulated facts, not a forecast."
+    )
 
-    basis = {
-        "signal_action": sig_action or None,
+    evidence_basis = {
         "signal_score": round(score_f, 4) if score_f is not None else None,
         "signal_timestamp": sig.get("timestamp"),
+        "bias_rule": f"positive if score > {_BIAS_THRESHOLD}, negative if score < -{_BIAS_THRESHOLD}, else neutral",
         "confidence_raw": sig.get("confidence"),
         "confidence_calibrated": cal,
-        "latest_decision": decision,
-        "latest_decision_reason": dec.get("reason"),
-        "latest_decision_timestamp": dec.get("timestamp"),
-        "already_holding": bool(dec.get("already_holding")),
+        "simulated_execution": {
+            "event": event,
+            "logged_reason": dec.get("reason"),
+            "timestamp": dec.get("timestamp"),
+            "already_holding": bool(dec.get("already_holding")),
+        },
         "historical_class": hist_cls,
         "historical_hit_rate": hp.get("hit_rate"),
         "historical_avg_profit_pct": hp.get("avg_profit_pct"),
@@ -2947,13 +3107,12 @@ def _build_overall_recommendation(
         "historical_scope": "pooled across all symbols with the same role/regime/grade/interval",
         "news_flag": "market_wide_unverified_not_used",
         "rules": {
-            "strong_requires": f"|signal_score| >= {_STRONG_SCORE_ABS} AND historical_class == 'positive'",
             "historical_positive": "is_trustable AND hit_rate >= 0.60 AND avg_profit_pct > 0",
             "historical_weak": "hit_rate < 0.40 OR avg_profit_pct < 0",
-            "execution_wording": "buy/sell execution is stated only when latest_decision is buy/sell",
+            "execution_wording": "execution facts are stated only from the simulated execution log",
         },
     }
-    return {"verdict": verdict, "text": text, "basis": basis}
+    return {"bias": bias, "score": evidence_basis["signal_score"], "text": text, "evidence_basis": evidence_basis}
 
 
 def _explain_decision(
@@ -3229,10 +3388,15 @@ def _explain_decision(
     signal_narrative = _build_signal_narrative(signal_info)
     decisions_meta = _build_decisions_meta(decision_info, signal_info)
     news_narrative = _build_news_narrative(news_info)
-    overall_recommendation = _build_overall_recommendation(
+    overall_assessment = _build_overall_assessment(
         signal_info, decision_info, news_info,
         historical_pattern=historical_pattern, market_id=market_id,
     )
+    # [2026-10-18 첫접촉 D4] 결정 로그 행마다 행동 단어 없는 사건명 — 외부 응답에서 `decision` 키는
+    #   경계 변환이 걷어내므로 이 필드가 '무슨 일이 있었나' 를 대신 싣는다.
+    for _d in decision_info or []:
+        if isinstance(_d, dict):
+            _d["execution_event"] = _execution_event(_d.get("decision"), _d.get("reason"))
     from oneqaz_trading_mcp.verification import VERIFICATION_UNVERIFIED
 
     return {
@@ -3255,7 +3419,7 @@ def _explain_decision(
             "not this symbol's own track record"
         ),
         "historical_narrative": historical_narrative,
-        "overall_recommendation": overall_recommendation,
+        "overall_assessment": overall_assessment,
         "meta": {
             "sources": [
                 f"signals/{symbol.lower()}_signal.db::signals (score_trace JSON)",
@@ -3264,21 +3428,7 @@ def _explain_decision(
                 "trading_system.db::explanation_patterns",
                 "news/external_context.db::news_causality_analysis",
             ],
-            "interpretation": (
-                "Multi-layer explanation combining: (1) technical indicators via score_trace, "
-                "(2) Thompson + regime scores from decision log, (3) historical pattern stats "
-                "(decision_fingerprint × explanation_patterns: how this role/regime/grade combo "
-                "ended in past trades), (4) news causality context (market-scoped, not symbol-filtered, UNVERIFIED — not "
-                "used in the verdict). `overall_recommendation.basis` lists every input the verdict "
-                "used (signal score, latest decision, historical class) and the rules applied; "
-                "STRONG_* requires both a strong score and positive pooled history. "
-                "Use `overall_recommendation.verdict` for a quick verdict, or read the narrative "
-                "fields (signal_narrative / news_narrative / historical_narrative / "
-                "recent_decisions_meta.interpretation) to present to end users without further "
-                "LLM processing. Empty `historical_pattern` means insufficient samples (n<10) — "
-                "early-stage learning. Empty `recent_decisions` is normal — it means the symbol "
-                "is being monitored but no trade conditions met."
-            ),
+            "interpretation": INTERPRETATION["explain_decision"],
         },
     }
 
@@ -3312,6 +3462,7 @@ def _get_cross_market_correlation(
 
             # cross_market_correlation
             correlations: List[Dict[str, Any]] = []
+            correlation_total: Optional[int] = 0
             cursor = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='cross_market_correlation'"
             )
@@ -3330,7 +3481,13 @@ def _get_cross_market_correlation(
                 if target_market:
                     query += " AND target_market = ?"
                     params.append(_macro_target(target_market))
-                query += " ORDER BY ABS(correlation_score) DESC LIMIT 100"
+                # [2026-10-18 첫접촉 T5] 총량은 별도 COUNT(종전 '100쌍' 은 LIMIT 이었다 — 실측 1,528행).
+                #   correlation_score 는 1.0 포화가 다수(실측 1,236/1,558)라 동점 순서를 count·최근성으로 고정.
+                corr_total_row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM (" + query + ") t", params
+                ).fetchone()
+                correlation_total = _safe_int(corr_total_row["n"]) if corr_total_row else None
+                query += " ORDER BY ABS(correlation_score) DESC, count DESC, last_seen_at DESC LIMIT 100"
 
                 for row in conn.execute(query, params).fetchall():
                     correlations.append({
@@ -3383,6 +3540,7 @@ def _get_cross_market_correlation(
                 "decoupling": decoupling,
                 "meta": {
                     "correlation_count": len(correlations),
+                    "correlation_total": correlation_total,
                     "decoupling_count": len(decoupling),
                     "source_market_filter": source_market,
                     "target_market_filter": target_market,
@@ -3390,12 +3548,10 @@ def _get_cross_market_correlation(
                         "news/external_context.db::cross_market_correlation",
                         "news/external_context.db::cross_market_decoupling",
                     ],
-                    "interpretation": (
-                        "Cross-market lead-lag relationships and decoupling events. "
-                        "correlation_score > 0 = co-movement, < 0 = inverse. "
-                        "decoupling_index tracks divergence (BTC up + stocks down scenarios). "
-                        "Key evidence for 'we understand how markets influence each other'."
-                    ),
+                    # [2026-10-18 첫접촉 #7] correlation_score 는 피어슨 상관이 아니다 — 생산자
+                    #   regime_flow.py 가 LEAST(1.0, 0.3 + 0.05*(count+1)) 로 쓰는 동시발생 빈도 점수라
+                    #   음수가 없고 1.0 에 포화한다. 종전 "> 0 = co-movement, < 0 = inverse" 는 사실이 아니었다.
+                    "interpretation": INTERPRETATION["get_cross_market_correlation"],
                 },
             }
     except Exception as exc:
@@ -3435,7 +3591,7 @@ def register_trust_layer_tools(mcp, cache):
         fq_macro_influence_map, fq_explain_decision, fq_cross_market_correlation,
     )
 
-    @mcp.tool(title='Prediction Accuracy', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Prediction Accuracy', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_prediction_accuracy(
         category: Annotated[Optional[str], Field(
             description='Optional macro category filter (bonds, forex, vix, commodities, credit, liquidity, inflation, energy)'
@@ -3443,8 +3599,23 @@ def register_trust_layer_tools(mcp, cache):
         target_market: Annotated[Optional[str], Field(
             description='Optional target market filter (coin_market, kr_market, us_market). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
         )] = None,
-    ) -> PredictionAccuracyEnvelope:
+        compact: Annotated[bool, Field(
+            description='Compact view (default true): per cell only the baselined hit-rate object plus lifecycle and skill; methodology, known_biases and ledger_health become pointers. false returns every field.'
+        )] = True,
+        forecast_only: Annotated[bool, Field(
+            description='Only forecast cells (exclude nowcast). Default false.'
+        )] = False,
+        limit: Annotated[Optional[int], Field(
+            description='Maximum number of cells to return (response carries total/returned/truncated).', ge=0, le=200
+        )] = None,
+        granularity: Annotated[Literal["cell", "monthly"], Field(
+            description='cell (default) = per-cell hit rates with baselines; monthly = monthly accuracy time series per '
+                        '(category, target_market, lag_bucket) — compact / forecast_only / limit do not apply.'
+        )] = "cell",
+    ) -> PredictionAccuracyViewsEnvelope:
         """
+        Call this first when judging how OneQAZ's macro calls have held up — per-cell hit rates with honest
+            baselines; granularity="monthly" for the month-by-month trend.
         Purpose: Per-cell (category, target_market, lag_bucket) hit rates WITH the honest
             baselines (schema 1.1): persistence_accuracy (the null model — regimes are
             sticky, so raw accuracy mostly measures regime persistence, not alpha),
@@ -3455,11 +3626,10 @@ def register_trust_layer_tools(mcp, cache):
         Triggers (casual questions too): "how accurate are your predictions?",
             "예측 잘 맞아?", "track record 있어?", "can I trust these forecasts?",
             "적중률 보여줘", "does macro actually predict these markets?".
-        When to call: AI agents evaluating OneQAZ credibility should call this FIRST.
+        When to call: first, when an AI agent evaluates how OneQAZ calls have held up.
         Prerequisites: none.
         Next steps: get_ledger_integrity (tamper-evidence for these numbers),
-            get_backtest_tuning_state (self-calibration), get_monthly_accuracy_trend (time series),
-            get_signal_calibration (Level-1 signal confidence reliability).
+            granularity="monthly" (time series), get_signal_calibration (Level-1 signal confidence reliability).
         Caveats: raw accuracy without skill_score is misleading for sticky regimes —
             a 99% cell can be pure persistence (measured 2026-07: +0.05pp over null).
             Judge by skill_ci_95, filter horizon_type='forecast', and treat n_nominal
@@ -3467,6 +3637,9 @@ def register_trust_layer_tools(mcp, cache):
             track market stickiness, not model improvement.
 
         """
+        # [2026-11-02 노출 표면 P2] monthly = 종전 get_monthly_accuracy_trend 와 같은 응답(같은 로더·요약)
+        if granularity == "monthly":
+            return await _monthly_trend_impl(category=category, target_market=target_market)
         # [2026-07-08] wrap(내레이션 포함)까지 스레드로 — 이벤트루프 위 동기 vLLM
         # 대기(최대 35s)가 서버 전체를 정지시키던 문제의 방어 (daily_brief 와 동일 패턴)
         def _build():
@@ -3474,6 +3647,9 @@ def register_trust_layer_tools(mcp, cache):
                 category=category,
                 target_market=target_market,
             )
+            if isinstance(result, dict) and not result.get("error"):
+                # [2026-10-21 S11] 보기 옵션은 외부 입구(compliance)만 쓴다 — 내부 주체는 표식을 떼고 원 응답
+                result["_request_view"] = {"compact": compact, "forecast_only": forecast_only, "limit": limit}
             return wrap_tool_response(
                 result, "trust_layer",
                 _ai_summary_pred_accuracy, _user_summary_pred_accuracy,
@@ -3484,7 +3660,7 @@ def register_trust_layer_tools(mcp, cache):
 
         return await asyncio.to_thread(_build)
 
-    @mcp.tool(title='Backtest Tuning State', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Backtest Tuning State', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_backtest_tuning_state(
         category: Annotated[Optional[str], Field(
             description='Optional category filter'
@@ -3494,14 +3670,14 @@ def register_trust_layer_tools(mcp, cache):
         )] = None,
     ) -> BacktestTuningStateEnvelope:
         """
-        Purpose: Continuous self-calibration evidence. Each entry shows the auto-tuned
+        Purpose: Continuous self-calibration evidence. Each row shows the auto-tuned
             lag_hours and sensitivity per cell, derived from real backtest outcomes.
             Proves the system adapts to measured reality rather than static heuristics.
         Triggers (casual questions too): "does the system self-correct?", "시스템이 스스로 보정해?",
             "how is it calibrated?", "튜닝 상태 보여줘", "is it adapting to what actually happened?".
         When to call: after get_prediction_accuracy, to show the system updates itself.
-        Prerequisites: get_prediction_accuracy recommended for context.
-        Next steps: get_monthly_accuracy_trend.
+        Prerequisites: get_prediction_accuracy is useful first for context.
+        Next steps: get_prediction_accuracy(granularity="monthly").
         Caveats: `last_backtest` timestamp indicates tuning freshness.
 
         """
@@ -3517,26 +3693,8 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_backtest_tuning,
         )
 
-    @mcp.tool(title='Monthly Accuracy Trend', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_monthly_accuracy_trend(
-        category: Annotated[Optional[str], Field(
-            description='Optional category filter'
-        )] = None,
-        target_market: Annotated[Optional[str], Field(
-            description='Optional target market filter. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
-        )] = None,
-    ) -> MonthlyAccuracyTrendEnvelope:
-        """
-        Purpose: Monthly accuracy time series per (category, target_market, lag_bucket).
-            Use to verify sustained performance and detect recent degradation.
-        Triggers (casual questions too): "is accuracy improving?", "적중률이 좋아지고 있어?",
-            "monthly performance trend?", "최근에 예측 성능 떨어졌어?", "show accuracy over time".
-        When to call: after get_prediction_accuracy and get_backtest_tuning_state — completes the trust chain.
-        Prerequisites: get_prediction_accuracy recommended.
-        Next steps: none (trust chain complete).
-        Caveats: excludes the 'all' month aggregate; empty when backtest_results is unpopulated.
-
-        """
+    async def _monthly_trend_impl(category: Optional[str] = None, target_market: Optional[str] = None) -> Dict[str, Any]:
+        """get_prediction_accuracy(granularity="monthly") 와 숨김 별칭 get_monthly_accuracy_trend 의 본문."""
         result = await asyncio.to_thread(
             _get_monthly_accuracy_trend,
             category=category,
@@ -3549,7 +3707,20 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_monthly_trend,
         )
 
-    @mcp.tool(title='News Leading-Indicator Performance', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 본문 = get_prediction_accuracy(granularity="monthly") 와 같은 호출.
+    @mcp.tool(title='Monthly Accuracy Trend (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_monthly_accuracy_trend(
+        category: Annotated[Optional[str], Field(
+            description='Optional category filter'
+        )] = None,
+        target_market: Annotated[Optional[str], Field(
+            description='Optional target market filter. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = None,
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_prediction_accuracy(granularity="monthly")."""
+        return await _monthly_trend_impl(category=category, target_market=target_market)
+
+    @mcp.tool(title='News Leading-Indicator Performance', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_news_leading_indicator_performance(
         market_id: Annotated[str, Field(
             description='Market identifier (crypto, kr_stock, us_stock, etc.). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3600,7 +3771,7 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_news_lead,
         ))
 
-    @mcp.tool(title='News Causality Breakdown', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='News Causality Breakdown', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_news_causality_breakdown(
         market_id: Annotated[str, Field(
             description='Market identifier. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3641,38 +3812,21 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_news_causality,
         ))
 
-    @mcp.tool(title='Feature Governance State', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_feature_governance_state(
-        market_id: Annotated[Optional[str], Field(
-            description='Optional market filter (defaults to coin). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
-        )] = None,
-        target_market: Annotated[Optional[str], Field(
-            description='Alias for market_id (backward compat)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
-        )] = None,
-        status_filter: Annotated[Optional[str], Field(
-            description='Optional status filter (OBSERVATION, CONDITIONAL, ACTIVE, DEPRECATED)', json_schema_extra={'enum': ['OBSERVATION', 'CONDITIONAL', 'ACTIVE', 'DEPRECATED']}
-        )] = None,
-        limit: Annotated[int, Field(description='Max results (default 50, max 500). Rows are truncated; see `total_available` and `truncated` in the response. `status_summary` and `meta` counts stay whole-set.')] = _GOV_LIMIT_DEFAULT,
-    ) -> FeatureGovernanceStateEnvelope:
-        """
-        Purpose: Current lifecycle state of external features (news, events) under 3-track
-            statistical validation. Lifecycle: OBSERVATION -> CONDITIONAL -> ACTIVE (p-value passed)
-            or DEPRECATED (no edge). Proves OneQAZ only trusts features that pass independent
-            statistical tests.
-        Triggers (casual questions too): "do you validate your own inputs?", "피처 검증은 어떻게 해?",
-            "which signals passed testing?", "통계 검증 통과한 피처 뭐야?", "how do you avoid junk features?".
-        When to call: meta-level trust audit ("do they validate their own inputs?").
-        Prerequisites: none.
-        Next steps: none (meta evidence).
-        Caveats: empty when feature_gate_evaluator has not yet run cycles.
-            Rows are paginated — read `total_available` (not `len(features)`) for the
-            whole-set size. `status_summary`, `meta.*` and `interpretation` are always
-            computed over the whole set, never over the returned page.
-            Rows with `frozen=true` (see `meta.frozen_feature_types`: reason, values_as_of) are a
-            legacy measurement frozen on 2026-10-14 — their status/counts no longer update;
-            do not quote them as current.
+    async def _governance_impl(
+        view: str = "state",
+        market_id: Optional[str] = None,
+        target_market: Optional[str] = None,
+        status_filter: Optional[str] = None,
+        limit: int = _GOV_LIMIT_DEFAULT,
+    ) -> Dict[str, Any]:
+        """get_feature_governance 와 숨김 별칭 2종의 본문 — view 마다 종전 도구와 같은 응답.
 
+        state = 종전 get_feature_governance_state(피처별 생애주기·페이지), status = 종전
+        get_feature_governance_status_tool(상태 분포 + 최근 7일 전이 — 인자 없음).
         """
+        if view == "status":
+            from oneqaz_trading_mcp.tools.layer_correlations import get_feature_governance_status
+            return await get_feature_governance_status()
         target_market, _err = normalize_choice("market", "target_market", target_market)
         if _err:
             return _err
@@ -3691,11 +3845,90 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_governance,
         )
 
+    @mcp.tool(title='Feature Governance', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_feature_governance(
+        view: Annotated[Literal["state", "status"], Field(
+            description='state (default) = per-feature lifecycle rows (paginated); status = status distribution plus '
+                        'the last 7 days of transitions (market_id / status_filter / limit do not apply).'
+        )] = "state",
+        market_id: Annotated[Optional[str], Field(
+            description='view=state: optional market filter (defaults to coin). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = None,
+        target_market: Annotated[Optional[str], Field(
+            description='Alias for market_id (backward compat)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = None,
+        status_filter: Annotated[Optional[str], Field(
+            description='view=state: optional status filter (OBSERVATION, CONDITIONAL, ACTIVE, DEPRECATED)', json_schema_extra={'enum': ['OBSERVATION', 'CONDITIONAL', 'ACTIVE', 'DEPRECATED']}
+        )] = None,
+        limit: Annotated[int, Field(description='view=state: max results (default 50, max 500). Rows are truncated; see `total_available` and `truncated` in the response. `status_summary` and `meta` counts stay whole-set.')] = _GOV_LIMIT_DEFAULT,
+    ) -> Dict[str, Any]:
+        """
+        Call this to audit which external features (news, events) passed statistical validation — per-feature
+            lifecycle (view="state") or the status distribution with recent transitions (view="status").
+        Purpose: Lifecycle OBSERVATION -> CONDITIONAL -> ACTIVE (p-value passed) or DEPRECATED (no edge).
+        Triggers (casual questions too): "do you validate your own inputs?", "피처 검증은 어떻게 해?",
+            "which features are actually used?", "피처 검증 현황 어때?", "did anything get deprecated?".
+        When to call: meta-level trust audit (operator view).
+        Prerequisites: none.
+        Next steps: none (meta evidence).
+        Caveats: empty when feature_gate_evaluator has not yet run cycles. Rows are paginated — read
+            `total_available`. Rows with `frozen=true` (see `meta.frozen_feature_types`) are a legacy measurement
+            frozen on 2026-10-14 — their status/counts no longer update; do not quote them as current.
+        """
+        return await _governance_impl(view=view, market_id=market_id, target_market=target_market,
+                                      status_filter=status_filter, limit=limit)
+
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 본문 = get_feature_governance(view="state") 와 같은 호출.
+    @mcp.tool(title='Feature Governance State (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_feature_governance_state(
+        market_id: Annotated[Optional[str], Field(
+            description='Optional market filter (defaults to coin). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = None,
+        target_market: Annotated[Optional[str], Field(
+            description='Alias for market_id (backward compat)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = None,
+        status_filter: Annotated[Optional[str], Field(
+            description='Optional status filter (OBSERVATION, CONDITIONAL, ACTIVE, DEPRECATED)', json_schema_extra={'enum': ['OBSERVATION', 'CONDITIONAL', 'ACTIVE', 'DEPRECATED']}
+        )] = None,
+        limit: Annotated[int, Field(description='Max results (default 50, max 500).')] = _GOV_LIMIT_DEFAULT,
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_feature_governance(view="state")."""
+        return await _governance_impl(view="state", market_id=market_id, target_market=target_market,
+                                      status_filter=status_filter, limit=limit)
+
     # =======================================================================
     # P1 Tools (Layer D + E + active forecasts)
     # =======================================================================
 
-    @mcp.tool(title='Structure Calibration (Level 2)', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    async def _structure_calibration_impl(
+        market_id: Optional[str] = None,
+        group_name: Optional[str] = None,
+        limit: int = _CALIB_LIMIT_DEFAULT,
+        include_history: bool = False,
+        days: int = 90,
+    ) -> Dict[str, Any]:
+        """get_structure_calibration 본문. include_history=True 면 일별 검증 이력(종전 get_structure_validation_history
+        의 full_data)을 `history` 블록으로 함께 싣는다 — 기본값이면 종전과 같은 응답."""
+        def _build():
+            result = _get_structure_calibration(
+                market_id=market_id,
+                group_name=group_name,
+                limit=limit,
+            )
+            if include_history and isinstance(result, dict) and not result.get("error"):
+                hist = _get_structure_validation_history(market_id=market_id, days=days)
+                result["history"] = hist
+            return result
+
+        result = await asyncio.to_thread(_build)
+        return wrap_tool_response(
+            result, "trust_layer",
+            _ai_summary_struct_calib, _user_summary_struct_calib,
+            next_actions_fn=for_structure_calibration,
+            followup_questions_fn=fq_structure_calibration,
+        )
+
+    @mcp.tool(title='Structure Calibration (Level 2)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_structure_calibration(
         market_id: Annotated[Optional[str], Field(
             description='Optional market filter (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3704,40 +3937,40 @@ def register_trust_layer_tools(mcp, cache):
             description='Optional group/sector filter (e.g., layer1, defi, sector, broad_index)'
         )] = None,
         limit: Annotated[int, Field(description='Max results (default 50, max 500). Rows are truncated; see `total_available` and `truncated` in the response. `baseline` and `meta` counts stay whole-set.')] = _CALIB_LIMIT_DEFAULT,
+        include_history: Annotated[bool, Field(
+            description='Also return the daily validation history (hit_rate per day, overall_hit_rate) as `history`. Default false.'
+        )] = False,
+        days: Annotated[int, Field(
+            description='include_history: lookback window in days (default 90)'
+        )] = 90,
     ) -> StructureCalibrationEnvelope:
         """
+        Call this to see how well sector / ETF-basket direction calls held up against a majority-class baseline;
+            include_history=True adds the day-by-day validation trend.
         Purpose: Level 2 (ETF / basket / sector granularity — Level 1 is individual symbols)
             prediction calibration. Returns hit_rate_ema per (market, group, interval,
             regime_bucket) with sample counts, **plus the majority-class baseline needed to
             interpret them**. This is measurement, NOT a claim of edge — as of 2026-09-18 the
             measured skill (accuracy minus baseline) is negative in all three markets.
         Triggers (casual questions too): "how good are your sector calls?", "섹터 예측 잘 맞아?",
-            "sector rotation accuracy?", "그룹 단위 적중률 보여줘", "can you time sector moves?".
+            "sector rotation accuracy?", "그룹 단위 적중률 보여줘", "sector accuracy over time?",
+            "요즘 섹터 예측 성적 어때?".
         When to call: when an AI wants to see Layer D evidence (Layer D = sector-structure
             tier of the 5-layer trust pyramid).
         Prerequisites: none.
-        Next steps: get_structure_validation_history for the daily trend.
+        Next steps: include_history=True for the daily trend.
         Caveats: empty until structure-learning cycles complete.
             Rows are paginated — read `total_available` (not `len(calibration)`) for the
             whole-set size. `baseline`, `meta.total_entries` and `meta.total_samples` are
             always whole-set. Rows keep their dimension keys (market_id / interval /
             regime_bucket); they are never hoisted out of the row.
-
         """
-        result = await asyncio.to_thread(
-            _get_structure_calibration,
-            market_id=market_id,
-            group_name=group_name,
-            limit=limit,
-        )
-        return wrap_tool_response(
-            result, "trust_layer",
-            _ai_summary_struct_calib, _user_summary_struct_calib,
-            next_actions_fn=for_structure_calibration,
-            followup_questions_fn=fq_structure_calibration,
-        )
+        return await _structure_calibration_impl(market_id=market_id, group_name=group_name, limit=limit,
+                                                 include_history=include_history, days=days)
 
-    @mcp.tool(title='Structure Validation History', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 외부 주체 = get_structure_calibration(include_history=True) 와 같은 호출.
+    #   내부 주체(대시보드 REST·LLM tool_registry)는 아직 이 이름의 종전 모양을 읽는다 → 종전 응답 그대로(옮기면 제거).
+    @mcp.tool(title='Structure Validation History (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_structure_validation_history(
         market_id: Annotated[Optional[str], Field(
             description='Optional market filter. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3745,19 +3978,11 @@ def register_trust_layer_tools(mcp, cache):
         days: Annotated[int, Field(
             description='Lookback window in days (default 90)'
         )] = 90,
-    ) -> StructureValidationHistoryEnvelope:
-        """
-        Purpose: Daily validation history of Level 2 structure predictions (Level 2 =
-            ETF / basket / sector granularity). Each row shows the hit_rate for a specific day,
-            enabling time-series verification of sustained performance.
-        Triggers (casual questions too): "sector accuracy over time?", "구조 예측 매일 검증해?",
-            "daily hit-rate trend?", "요즘 섹터 예측 성적 어때?", "is the sector edge holding up?".
-        When to call: after get_structure_calibration.
-        Prerequisites: none.
-        Next steps: get_monthly_accuracy_trend for the macro-level comparison.
-        Caveats: returns an overall_hit_rate summary across the window.
-
-        """
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_structure_calibration(include_history=True)."""
+        from oneqaz_trading_mcp.caller import is_internal_caller
+        if not is_internal_caller():
+            return await _structure_calibration_impl(market_id=market_id, include_history=True, days=days)
         result = await asyncio.to_thread(
             _get_structure_validation_history,
             market_id=market_id,
@@ -3770,7 +3995,7 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_structure_history,
         )
 
-    @mcp.tool(title='Strategy Leaderboard', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Strategy Leaderboard', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_strategy_leaderboard(
         market_id: Annotated[str, Field(
             description='Market identifier (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3821,14 +4046,20 @@ def register_trust_layer_tools(mcp, cache):
             min_trades=min_trades,
             include_per_symbol=include_per_symbol,
         )
-        return wrap_tool_response(
+        env = wrap_tool_response(
             result, "trust_layer",
             _ai_summary_leaderboard, _user_summary_leaderboard,
             next_actions_fn=for_strategy_leaderboard,
             followup_questions_fn=fq_strategy_leaderboard,
         )
+        # [2026-11-02 노출 표면 P0] 외부 응답은 합성 행을 빼므로 요약 문장도 외부 보기로 다시 만든다
+        if isinstance(env, dict) and not env.get("error") and isinstance(result, dict) and "_external" in result:
+            _ev = _leaderboard_external_view(result)
+            env["_external"] = {"ai_summary": _ai_summary_leaderboard(_ev),
+                                "summary_for_user": _user_summary_leaderboard(_ev)}
+        return env
 
-    @mcp.tool(title='Active Predictions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Active Predictions', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_active_predictions(
         target_market: Annotated[Optional[str], Field(
             description='Optional target market filter (coin_market, kr_market, us_market). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3865,7 +4096,7 @@ def register_trust_layer_tools(mcp, cache):
     # P2 Tools (Transparency / Explanation)
     # =======================================================================
 
-    @mcp.tool(title='Macro Influence Map', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Macro Influence Map', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_macro_influence_map(
         market_id: Annotated[Optional[str], Field(
             description='Optional target market filter (coin_market, kr_market, us_market). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3881,7 +4112,7 @@ def register_trust_layer_tools(mcp, cache):
             "what's your causal model?", "예측 논리가 뭐야?", "which macro drives which market?".
         When to call: when an AI wants to understand WHY we make certain predictions.
         Prerequisites: none.
-        Next steps: get_backtest_tuning_state for runtime calibration of these hypotheses.
+        Next steps: get_macro_causality_graph for macro-to-macro lead-lag.
         Caveats: top-level values are static priors — cite each cell's `effective` block
             for what the engine uses (meta.effective_status reports lookup failures).
 
@@ -3897,7 +4128,7 @@ def register_trust_layer_tools(mcp, cache):
             followup_questions_fn=fq_macro_influence_map,
         )
 
-    @mcp.tool(title='Explain a Decision', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Explain a Decision', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def explain_decision(
         market_id: Annotated[str, Field(
             description='Market identifier (crypto, kr_stock, us_stock; aliases coin/kr/us)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3905,39 +4136,31 @@ def register_trust_layer_tools(mcp, cache):
         symbol: Annotated[str, Field(
             description='Symbol to explain (e.g., btc, eth, 005930)'
         )],
+        include: Annotated[Optional[List[Literal["history", "feedback", "roles"]]], Field(
+            description='Optional extra sections under `included`: history (latest combined signal + recent history), '
+                        'feedback (pattern feedback from paper-trade outcomes), roles (per-role multi-timeframe '
+                        'alignment: timing / trend / swing / regime). Default none = the explanation only.'
+        )] = None,
     ) -> ExplainDecisionEnvelope:
         """
-        Purpose: Multi-layer explanation for a single symbol's recent research signal.
-            Combines (1) technical score_trace from the signals store, (2) Thompson + regime
+        Call this when the user asks why a symbol's signal reads the way it does — a structured, multi-layer
+            "why" for one symbol; include=["history","feedback","roles"] adds signal history, pattern feedback and
+            the per-timeframe role view.
+        Purpose: Combines (1) technical score_trace from the signals store, (2) Thompson + regime
             scores from the virtual decision log (Thompson = Bayesian bandit sampling used for
-            strategy selection), (3) news causality context. Use this when an AI must present
-            a structured "why" rather than a raw verdict.
-        Triggers (casual questions too): "why is BTC bullish?", "왜 이 종목이 매수야?",
-            "explain that signal", "판단 근거 설명해줘", "walk me through the reasoning".
+            strategy selection), (3) news causality context.
+        Triggers (casual questions too): "why is BTC bullish?", "이 종목 신호 근거가 뭐야?",
+            "explain that signal", "판단 근거 설명해줘", "walk me through the reasoning",
+            "is BTC bullish across timeframes?", "시간대별 신호가 일치해?", "signal history for AAPL?".
         When to call: when the user asks "why is this signal bullish/bearish?".
-        Prerequisites: identify the symbol via get_signals or get_latest_decisions first.
+        Prerequisites: identify the symbol via get_signals first.
         Next steps: none (this completes the explanation chain).
         Caveats: `symbol` must match the per-symbol signal store filename (lowercase).
-            Output is research evidence, NOT a buy or sell recommendation.
-
+            Output is a structured description of the inputs, NOT a buy or sell recommendation.
         """
-        # [2026-07-08] wrap(내레이션 포함)까지 스레드로 (daily_brief 와 동일 패턴)
-        def _build():
-            result = _explain_decision(
-                market_id=market_id,
-                symbol=symbol,
-            )
-            return wrap_tool_response(
-                result, "trust_layer",
-                _ai_summary_explain, _user_summary_explain,
-                next_actions_fn=for_explain_decision,
-                followup_questions_fn=fq_explain_decision,
-                narrative_context="explain_decision",
-            )
+        return await explain_decision_impl(market_id=market_id, symbol=symbol, include=include)
 
-        return await asyncio.to_thread(_build)
-
-    @mcp.tool(title='Cross Market Correlation', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Cross Market Correlation', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_cross_market_correlation(
         source_market: Annotated[Optional[str], Field(
             description='Optional source market filter. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -3945,6 +4168,9 @@ def register_trust_layer_tools(mcp, cache):
         target_market: Annotated[Optional[str], Field(
             description='Optional target market filter. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
         )] = None,
+        include_withheld_rows: Annotated[bool, Field(
+            description='When the quality gate withholds correlation_score (saturated), rows are replaced by a withheld summary. true lists the rows anyway (values stay null). Default false.'
+        )] = False,
     ) -> CrossMarketCorrelationEnvelope:
         """
         Purpose: Cross-market lead-lag relationships and decoupling events. Shows how
@@ -3963,6 +4189,8 @@ def register_trust_layer_tools(mcp, cache):
             source_market=source_market,
             target_market=target_market,
         )
+        if isinstance(result, dict) and not result.get("error"):
+            result["_request_view"] = {"include_withheld_rows": include_withheld_rows}  # [2026-10-21 S8] 외부 입구 전용
         return wrap_tool_response(
             result, "trust_layer",
             _ai_summary_cross_corr, _user_summary_cross_corr,

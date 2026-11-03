@@ -32,6 +32,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
+from oneqaz_trading_mcp.tier_registry import WHAT_PRO_UNLOCKS
+
 try:
     from pydantic import BaseModel, ConfigDict, Field
     _HAS_PYDANTIC = True
@@ -57,9 +59,8 @@ if _HAS_PYDANTIC:
         data_freshness_seconds: int = 120
         # [2026-10-13] 위 값의 근거 — 실측 데이터 나이가 아니라 ai_summary 캐시 TTL 상수 (additive).
         data_freshness_basis: Literal["ai_summary_cache_ttl"] = "ai_summary_cache_ttl"
-        what_pro_unlocks: str = (
-            "33x daily quota (50K), 3.3x burst (200/min) — same tools, higher volume"
-        )
+        # [2026-11-02 노출 표면] Pro 는 도구도 더한다 — 응답 값과 같은 단일 소스
+        what_pro_unlocks: str = WHAT_PRO_UNLOCKS
         pricing_url: str = "https://api.oneqaz.com/pricing"
         key_signup_url: str = "https://api.oneqaz.com/keys"
         self_correcting: bool = True
@@ -232,8 +233,12 @@ if _HAS_PYDANTIC:
         wins: int
         losses: int
         win_rate: float
-        total_pnl: float
+        # [2026-10-18 F7] 외부 응답은 total_pnl 대신 sum_of_trade_pct·mean_trade_pct·aggregation(내부는 total_pnl)
+        total_pnl: Optional[float] = None
         avg_pnl: float
+        sum_of_trade_pct: Optional[float] = None
+        mean_trade_pct: Optional[float] = None
+        aggregation: Optional[str] = None
 
 
     class TradeHistoryData(BaseModel):
@@ -265,6 +270,9 @@ if _HAS_PYDANTIC:
         profitable: Optional[int] = None
         losing: Optional[int] = None
         avg_pnl: Optional[float] = None
+        sum_of_trade_pct: Optional[float] = None
+        mean_trade_pct: Optional[float] = None
+        aggregation: Optional[str] = None
 
 
     class PositionsData(BaseModel):
@@ -280,7 +288,9 @@ if _HAS_PYDANTIC:
         symbol: str
         market_id: Optional[str] = None
         interval: Optional[str] = None
-        action: Optional[str] = None
+        # [2026-10-18 첫접촉 D1·CF6] 엔진 행동 라벨(action)은 광고하지 않는다 — 외부 응답에서는 경계 변환이 걷어내고
+        #   bias(signal_score 부호, ±0.1 = 판정 원장이 채점하는 규칙)를 싣는다.
+        bias: Optional[Literal["positive", "neutral", "negative"]] = None
         signal_score: Optional[float] = None
         confidence: Optional[float] = None
         price: Optional[float] = None
@@ -347,8 +357,11 @@ if _HAS_PYDANTIC:
         narrative: str
         primary_market: Optional[str] = None
         macro_regime: DailyBriefMacroRegime = Field(default_factory=DailyBriefMacroRegime)
-        strong_signals: List[SignalRow] = Field(default_factory=list)
-        # [2026-10-14] 시장별 심볼당 최신 신호의 action 분포(엔진의 현재 자세) — {market: {symbols, by_action, basis}}
+        # [2026-10-18 첫접촉 D1] 시장별 |signal_score| 순위 예시 — 순위는 적중 신뢰도가 아니다.
+        #   외부 응답 이름 = top_ranked_signals. strong_signals 는 루프백·LAN 내부 주체가 받는 구 이름.
+        top_ranked_signals: Optional[List[SignalRow]] = None
+        strong_signals: Optional[List[SignalRow]] = None
+        # 시장별 심볼당 최신 신호의 점수 부호 분포 — {market: {symbols, by_bias, basis}}
         market_breadth: Dict[str, Any] = Field(default_factory=dict)
         yesterday_trades: DailyBriefYesterdayTrades = Field(default_factory=DailyBriefYesterdayTrades)
         winning_count: int = 0
@@ -357,21 +370,25 @@ if _HAS_PYDANTIC:
         meta: DailyBriefMeta = Field(default_factory=DailyBriefMeta)
 
 
-    class ExplainDecisionRecommendation(BaseModel):
+    class ExplainDecisionAssessment(BaseModel):
+        """Descriptive assessment, not a verdict: score, score-sign bias (+/-0.1), text and every input used.
+
+        Replaced the former verdict object on 2026-10-18 (first-contact D4)."""
         model_config = ConfigDict(extra="allow")
-        verdict: Optional[str] = None
+        bias: Optional[Literal["positive", "neutral", "negative"]] = None
+        score: Optional[float] = None
         text: Optional[str] = None
-        # [2026-10-07 ANS-001] verdict 산출 입력·규칙 (signal_score, latest_decision,
-        # already_holding, historical_class, news_flag, rules) — 외부 자동 검증용
-        basis: Optional[Dict[str, Any]] = None
+        # 입력·규칙 전부(signal_score, bias_rule, confidence_raw/calibrated, simulated_execution,
+        # historical_class·hit_rate·avg_profit_pct·sample_count·scope, news_flag, rules) — 외부 자동 검증용
+        evidence_basis: Optional[Dict[str, Any]] = None
 
 
     class ExplainDecisionData(BaseModel):
         """`full_data` for explain_decision."""
         model_config = ConfigDict(extra="allow")
         symbol: str
-        overall_recommendation: ExplainDecisionRecommendation = Field(
-            default_factory=ExplainDecisionRecommendation
+        overall_assessment: ExplainDecisionAssessment = Field(
+            default_factory=ExplainDecisionAssessment
         )
         layers: Dict[str, Any] = Field(default_factory=dict)
 
@@ -396,7 +413,9 @@ if _HAS_PYDANTIC:
     class DecisionRow(BaseModel):
         model_config = ConfigDict(extra="allow")
         symbol: Optional[str] = None
-        decision: Optional[str] = None
+        # [2026-10-18 첫접촉 D3·D4] 시뮬 체결 사건명 — position_opened / position_closed / already_holding /
+        #   no_new_trade. 엔진 decision 라벨은 외부 응답에서 경계 변환이 걷어낸다(광고하지 않는다).
+        execution_event: Optional[str] = None
         signal_score: Optional[float] = None
         timestamp: Optional[Any] = None
         timestamp_str: Optional[str] = None
@@ -408,9 +427,10 @@ if _HAS_PYDANTIC:
     class DecisionsStats(BaseModel):
         model_config = ConfigDict(extra="allow")
         total: int = 0
-        buy_count: int = 0
-        sell_count: int = 0
-        hold_count: int = 0
+        # [2026-10-18 첫접촉 D3·D4] 행동 라벨 개수 대신 시뮬 체결 사건 개수(get_latest_decisions 만 채운다)
+        position_opened_count: Optional[int] = None
+        position_closed_count: Optional[int] = None
+        no_change_count: Optional[int] = None
 
 
     class LatestDecisionsData(BaseModel):
@@ -530,6 +550,11 @@ if _HAS_PYDANTIC:
 
     class MonthlyAccuracyTrendEnvelope(ToolEnvelope):
         full_data: Optional[MonthlyAccuracyTrendData] = None  # type: ignore[assignment]
+
+    # [2026-11-02 노출 표면 P2] get_prediction_accuracy(granularity=cell|monthly) — 보기마다 full_data 모양이 다르다.
+    #   루트는 객체 그대로(anyOf 루트면 FastMCP 가 {"result": ...} 로 감싸 기존 모양이 바뀐다), full_data 만 둘 중 하나.
+    class PredictionAccuracyViewsEnvelope(ToolEnvelope):
+        full_data: Optional[Union[PredictionAccuracyData, MonthlyAccuracyTrendData]] = None  # type: ignore[assignment]
 
     class BacktestTuningStateEnvelope(ToolEnvelope):
         full_data: Optional[BacktestTuningStateData] = None  # type: ignore[assignment]
@@ -703,7 +728,8 @@ if _HAS_PYDANTIC:
         symbol: Optional[str] = None
         timestamp: Optional[str] = None
         roles: Dict[str, Any] = Field(default_factory=dict)
-        hierarchy: Dict[str, Any] = Field(default_factory=dict)
+        # [2026-10-19 카나리 I-09] 엔진 hierarchy 가 없으면 null + gaps (기본값 채우기 폐지) — Optional
+        hierarchy: Optional[Dict[str, Any]] = Field(default_factory=dict)
         combined: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -899,7 +925,8 @@ if _HAS_PYDANTIC:
         model_config = ConfigDict(extra="allow")
         target: Dict[str, Any]
         relation: Literal["leads", "lags", "co_moves", "member_of", "has_member", "mentioned_in",
-                          "affects", "affected_by"] = Field(description="Reads '<entity> <relation> <target>'")
+                          "tagged_with", "affects", "affected_by",
+                          "market_wide_context"] = Field(description="Reads '<entity> <relation> <target>'")  # 10-19 I-28
         scope: Literal["direct", "group", "market_wide"] = "direct"
         evidence: EntityEvidence
         target_observation: Optional[Dict[str, Any]] = None
@@ -983,7 +1010,7 @@ if _HAS_PYDANTIC:
         "SearchResult",
         # Envelopes
         "ToolEnvelope", "ErrorEnvelope",
-        "PredictionAccuracyEnvelope", "StrategyLeaderboardEnvelope",
+        "PredictionAccuracyEnvelope", "PredictionAccuracyViewsEnvelope", "StrategyLeaderboardEnvelope",
         "TradeHistoryEnvelope", "PositionsEnvelope", "SignalsEnvelope",
         "DailyBriefEnvelope", "ExplainDecisionEnvelope",
         "TradeAnalysisEnvelope", "LatestDecisionsEnvelope",

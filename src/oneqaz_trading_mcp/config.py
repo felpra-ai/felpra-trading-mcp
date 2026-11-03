@@ -372,9 +372,8 @@ def _pg_route_for_db_path(db_path: Path) -> Optional[Dict[str, Any]]:
         if "us_market" in parts:
             return {"schema": "market_us",   "table_alias": {"analysis": "regime_group_analysis"}}
 
-    # 6) crow/data_storage/crow_context.db → crow schema (Pipeline G)
-    if name == "crow_context.db":
-        return {"schema": "crow"}
+    # 6) (2026-10-20 삭제) crow/data_storage/crow_context.db → crow 라우팅 — MCP 소비자 0(10-14·10-20 grep) 인 휴면 경로였고,
+    #    금지항목 6(Crow 의 MCP 유입 금지)상 MCP 가 crow 를 열 이유가 없다. MCP 의 DB 롤(mcp_srv)에도 crow 권한이 없다.
 
     # 7) llm_factory/store/conversation.db → llm_factory schema (Pipeline F consumer)
     if name == "conversation.db" and "llm_factory" in parts:

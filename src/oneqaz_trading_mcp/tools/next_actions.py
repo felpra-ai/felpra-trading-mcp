@@ -75,7 +75,9 @@ def for_prediction_accuracy(data: Dict[str, Any]) -> List[Dict[str, Any]]:
         return actions
 
     # 약한 카테고리 + drift 탐색
-    weakest = None  # (acc, category, target)
+    # [2026-10-28 카나리 J-01 · KD1] 약한 셀 = T-06 객체(외부 셀과 같은 정의)로 — 원본 EMA `accuracy` 숫자 금지
+    from oneqaz_trading_mcp.accuracy_metric import cell_phrase, pick_phrase_cells
+    weakest = pick_phrase_cells(summary)["weakest"]  # (category, target, lag, obj) | None
     drift_hit = None  # (category, target, direction)
     for category, targets in summary.items():
         if not isinstance(targets, dict):
@@ -86,12 +88,6 @@ def for_prediction_accuracy(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             for lag_key, info in lags.items():
                 if not isinstance(info, dict):
                     continue
-                acc = _safe_float(info.get("accuracy"))
-                samples = info.get("samples") or 0
-                # 약한 카테고리: accuracy < 0.5 + 표본 30 이상
-                if samples >= 30 and acc < 0.5:
-                    if weakest is None or acc < weakest[0]:
-                        weakest = (acc, category, target)
                 # drift 신호 있으면 우선
                 if isinstance(info.get("drift"), dict):
                     drift_hit = (category, target, info["drift"].get("direction"))
@@ -101,17 +97,17 @@ def for_prediction_accuracy(data: Dict[str, Any]) -> List[Dict[str, Any]]:
         actions.append(_action(
             "investigate_drift",
             "get_monthly_accuracy_trend",
-            f"{cat}×{tgt} 에서 drift 감지({direction}). 월별 시계열로 추세 검증 필요.",
+            f"{cat}×{tgt} 에서 drift 감지({direction}, 최근 EMA 기준 — 기준선 없음). 월별 시계열로 추세 검증 필요.",
             args={"category": cat, "target_market": tgt},
             priority="high",
         ))
 
     if weakest is not None:
-        acc, cat, tgt = weakest
+        cat, tgt, _lag, obj = weakest
         actions.append(_action(
             "investigate_weak_category",
             "get_backtest_tuning_state",
-            f"{cat}×{tgt} accuracy={acc:.2f} (sub-50%). 자기보정이 lag/sensitivity 를 어떻게 조정했는지 확인.",
+            f"{cat}×{tgt} 셀은 기준선 아래({cell_phrase(obj)}). 자기보정이 lag/sensitivity 를 어떻게 조정했는지 확인.",
             args={"category": cat, "target_market": tgt},
             priority="high",
         ))
@@ -119,9 +115,9 @@ def for_prediction_accuracy(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     # 일반 흐름 — 큰 문제 없으면 시계열로 sustained edge 검증
     if not actions:
         actions.append(_action(
-            "verify_sustained_edge",
+            "check_monthly_trend",
             "get_monthly_accuracy_trend",
-            "전반적 정확도 양호. 월별 시계열로 최근 degradation 없는지 확인 권장.",
+            "월별 시계열로 최근 정확도 변화(degradation 여부) 확인.",
         ))
     return actions
 
@@ -133,7 +129,8 @@ def for_prediction_accuracy(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 def for_backtest_tuning(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """튜닝 freshness + 적용된 카테고리 수 기반."""
     actions: List[Dict[str, Any]] = []
-    entries = data.get("entries") or data.get("tuning_state") or []
+    # [2026-10-18 첫접촉] 실제 응답 키 = tuning_entries (종전엔 entries/tuning_state 만 읽어 항상 '비어있음' 분기)
+    entries = data.get("tuning_entries") or data.get("entries") or data.get("tuning_state") or []
     if not entries:
         actions.append(_action(
             "verify_active_predictions",
@@ -162,7 +159,8 @@ def for_backtest_tuning(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def for_monthly_trend(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     actions: List[Dict[str, Any]] = []
-    series = data.get("series") or data.get("trends") or []
+    # [2026-10-18 첫접촉] 실제 응답 키 = trend (종전엔 series/trends 만 읽어 항상 fallback 분기)
+    series = data.get("trend") or data.get("series") or data.get("trends") or []
     if not series:
         actions.append(_action(
             "fallback_to_lifetime",
@@ -577,11 +575,12 @@ def for_strategy_distribution(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             "get_strategy_leaderboard",
             "전략 분포 비어있음. 학습된 전략 leaderboard 로 fallback.",
         )]
-    if isinstance(dist, dict) and len(dist) <= 2:
+    # [2026-10-18 첫접촉] 실제 응답 distribution 은 list — 종전 dict 전용 검사라 집중 경고가 한 번도 안 났다.
+    if isinstance(dist, (dict, list)) and len(dist) <= 2:
         actions.append(_action(
             "concentration_warning",
             "get_strategy_leaderboard",
-            f"전략 {len(dist)}개로만 집중. 다른 학습된 전략 확인 권장.",
+            f"포지션이 전략 {len(dist)}개에만 분포 — 학습된 전략 목록과 비교.",
             priority="high",
         ))
     actions.append(_action(
@@ -596,36 +595,64 @@ def for_strategy_distribution(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 # signals.py (3)
 # ---------------------------------------------------------------------------
 
+
+def _skill_ranked(market: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """[2026-10-19 카나리 M-14] '|점수| 1위 예시' 안내는 실력 셀(skill_proven) 행만. 셀 표가 없으면 그대로."""
+    from oneqaz_trading_mcp.skill_cells import cell_status
+    out = []
+    for s in rows:
+        st = cell_status(market, s.get("interval"), s.get("regime_label")).get("status")
+        if st == "unknown":
+            return rows
+        if st == "skill_proven":
+            out.append(s)
+    return out
+
+
 def for_signals(data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """get_signals: 강한 시그널 발견 → deep-dive 추천."""
+    """get_signals: |점수| 1위 예시 → 입력·근거 deep-dive.
+
+    [2026-10-18 첫접촉 D1·CF4] 종전 '미보정 confidence > 0.7 = 강한 시그널'. raw confidence 는 0.70~0.74 에
+    몰려 변별력이 없고(진단 §4), '강한' 은 결론 어휘다 → |signal_score| 1위를 '순위 예시' 로만 부른다.
+    """
     actions: List[Dict[str, Any]] = []
     signals = data.get("signals") or data.get("entries") or []
     if not signals:
-        return [_action(
-            "verify_freshness",
-            "get_latest_decisions",
-            "시그널 결과 비어있음. 시그널 파이프라인이 도는지 결정 이력으로 확인.",
-            priority="high",
-        )]
+        # [2026-10-19 카나리 M-02] 빈 결과 안내를 장 상태로 가른다. 종전 문구("시그널 파이프라인이 도는지 확인")는
+        #   운영자용 점검 지시라 장 마감(정상)을 장애처럼 읽히게 했다 — 외부 응답에 운영자 문구를 넣지 않는다.
+        meta = data.get("meta") or {}
+        market = data.get("market_id") or "crypto"
+        sym = (data.get("filters") or {}).get("symbol")
+        tool, args = (("get_symbol_context", {"symbol": sym, "market_id": market}) if sym
+                      else ("get_market_context", {"market": market}))
+        if meta.get("session_state") == "closed":
+            why = "장 마감 상태 — 마지막 세션 기준으로도 이 조건의 시그널이 없다. 현재 상태 요약: " + tool
+        else:
+            why = "이 창에 조건에 맞는 시그널이 없다(gaps 참조). 현재 상태 요약: " + tool
+        return [_action("see_current_context", tool, why, args=args)]
 
     market = data.get("market_id") or "crypto"
-    # confidence 가 높은 시그널 식별
-    strong = [s for s in signals if isinstance(s, dict) and _safe_float(s.get("confidence", 0)) > 0.7]
-    if strong:
-        top = strong[0]
+    ranked = sorted(
+        (s for s in signals if isinstance(s, dict) and s.get("signal_score") is not None),
+        key=lambda s: abs(_safe_float(s.get("signal_score", 0))), reverse=True,
+    )
+    ranked = _skill_ranked(market, ranked)
+    if ranked:
+        top = ranked[0]
         sym = top.get("symbol") or top.get("coin")
         if sym:
             actions.append(_action(
-                "deep_dive_strong_signal",
+                "deep_dive_top_ranked",
                 "get_signal_detail",
-                f"{sym} confidence={_safe_float(top.get('confidence', 0)):.2f} 강한 시그널. 상세 + 이력 확인.",
-                args={"market_id": market, "coin": sym},
+                f"{sym} — 이 응답의 |점수| 1위 예시(점수 {_safe_float(top.get('signal_score', 0)):+.3f}). "
+                "순위는 적중 신뢰도가 아님 — 상세·이력 확인.",
+                args={"market_id": market, "symbol": sym},
                 priority="high",
             ))
             actions.append(_action(
-                "explain_strong_signal",
+                "explain_top_ranked",
                 "explain_decision",
-                f"{sym} 시그널의 다층 설명 (technical + Thompson + news).",
+                f"{sym} 시그널의 다층 설명 (technical + Thompson + 과거 등급).",
                 args={"market_id": market, "symbol": sym},
             ))
     actions.append(_action(
@@ -704,7 +731,7 @@ def for_latest_decisions(data: Dict[str, Any]) -> List[Dict[str, Any]]:
         return [_action(
             "fallback_signals",
             "get_signals",
-            "결정 이력 비어있음. 시그널 파이프라인이 신호를 만드는지 직접 확인.",
+            "이 창에 시뮬레이션 결정 기록이 없다(장 마감·휴장일 수 있음). 시그널 조회: get_signals.",  # [2026-10-19 M-02] 운영자 문구 제거
             args={"market_id": market},
             priority="high",
         )]
@@ -860,13 +887,15 @@ def for_sector_correlations(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     if pairs:
         top = pairs[0] if isinstance(pairs, list) else None
         if top and isinstance(top, dict):
-            sym = top.get("a")
-            if sym:
+            grp = top.get("a")
+            if grp:
+                # [2026-10-18 첫접촉 #6] pair 의 a/b 는 그룹(섹터·ETF) id 다 — 종목 인자를 받는
+                #   get_symbol_peer_links_tool 로 넘기면 빈 결과였다 → 그룹 컨텍스트로 연결.
                 actions.append(_action(
-                    "deep_dive_top_pair",
-                    "get_symbol_peer_links_tool",
-                    f"가장 강한 pair 의 lead-lag 관계 확인 ({top.get('a')}↔{top.get('b')}).",
-                    args={"market_id": market, "symbol": sym},
+                    "deep_dive_top_pair_group",
+                    "get_group_context",
+                    f"|상관| 1위 그룹 pair 중 {grp} 의 구성·연결 맥락 확인 ({top.get('a')}↔{top.get('b')}).",
+                    args={"market_id": market, "group": grp},
                     priority="high",
                 ))
     actions.append(_action(
@@ -895,14 +924,15 @@ def for_macro_causality_graph(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def for_symbol_peer_links(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     market = data.get("market_id") or "us_stock"
-    symbol = data.get("symbol")
+    # [2026-10-18 첫접촉] 실제 응답 키 = focus_symbol (종전 symbol 만 읽어 이 분기가 안 났다)
+    symbol = data.get("focus_symbol") or data.get("symbol")
     actions: List[Dict[str, Any]] = []
     if symbol:
         actions.append(_action(
-            "see_symbol_signal",
-            "get_signal_detail",
-            f"{symbol} 의 시그널과 peer 의 시그널 비교.",
-            args={"market_id": market, "coin": symbol},
+            "see_symbol_context",
+            "get_symbol_context",
+            f"{symbol} 의 소속 그룹·연결 맥락 확인.",
+            args={"market_id": market, "symbol": symbol},
             priority="high",
         ))
     actions.append(_action(

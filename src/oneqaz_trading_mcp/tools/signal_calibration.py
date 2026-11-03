@@ -16,6 +16,8 @@ confidence 버킷별 실현 적중률 + ECE 를 서빙한다. 에이전트가 "c
 
 from __future__ import annotations
 
+from oneqaz_trading_mcp.compliance import INTERPRETATION  # [2026-10-28 첫접촉 1-b probe 4] 해석 지침 단일 소스
+
 import logging
 from typing import Annotated, Any, Dict, List, Optional
 
@@ -305,11 +307,7 @@ def _get_signal_calibration(
                 "treat significance conservatively (see get_prediction_accuracy "
                 "n_effective discussion for the same issue at the macro layer)."
             ),
-            "interpretation": (
-                "A calibrated confidence c should realize ≈ c hit rate. If the [0.9,1.0] "
-                "bucket realizes far below 0.9, treat signal confidence as a relative "
-                "ranking score, not a probability."
-            ),
+            "interpretation": INTERPRETATION["get_signal_calibration"],
         },
     }
 
@@ -373,7 +371,7 @@ def _ai_summary_calibration(data: Dict[str, Any]) -> str:
         "judgment for every interval). "
         + "; ".join(parts)
         + ". Cells flagged withheld/degenerate/non_monotone are not calibration evidence. "
-        "If realized << stated confidence, treat confidence as ranking score, not probability."
+        "If realized << stated confidence, read confidence as an uncalibrated ranking score."
     )
 
 
@@ -391,7 +389,7 @@ def _user_summary_calibration(data: Dict[str, Any]) -> str:
 def register_signal_calibration_tools(mcp, cache):
     """get_signal_calibration 등록 (RCA T5)."""
 
-    @mcp.tool(title='Signal Calibration', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Signal Calibration', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_signal_calibration(
         market_id: Annotated[Optional[str], Field(description='Optional filter (crypto | kr_stock | us_stock)')] = None,
         interval: Annotated[Optional[str], Field(description='Optional candle interval filter (e.g. 15m, 30m, 240m, 1d)')] = None,

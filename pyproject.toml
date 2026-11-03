@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oneqaz-trading-mcp"
-version = "0.5.1"
+version = "0.6.0"
 description = "MCP server for trading signal analysis, position monitoring, market regime detection, and Trust Layer (B2AI credibility verification)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
-    "fastmcp>=2.14,!=3.*,<5",  # tested: 2.14.7 and 4.0.11 / 4.1.0 (3.x untested)
+    "fastmcp>=4.0.11,<5",  # 0.6.0: plan filter + response conversion are FastMCP 4 middleware (2.x cannot load them); hosted = 4.0.11
     # Security floors (2026-10) for transitive deps pulled in by fastmcp, so old environments or cached images cannot keep vulnerable versions
     "starlette>=1.3.1",  # CVE-2026-48710 BadHost · CVE-2026-48817 · CVE-2026-48818 · CVE-2026-54282 · CVE-2026-54283 (form size limit DoS on the OAuth /token path)
     "mcp>=1.30.0",  # CVE-2026-59951 (stateful session accumulation DoS; this server runs stateless)
@@ -43,3 +43,7 @@ Issues = "https://github.com/oneqaz-trading/oneqaz-trading-mcp/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# runtime data read next to the code (asset_class.py, quality_gate.py) — synced from the monorepo
+oneqaz_trading_mcp = ["asset_classes.json", "quality_gate.json"]

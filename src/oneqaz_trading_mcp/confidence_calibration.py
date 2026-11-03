@@ -213,9 +213,9 @@ CALIBRATION_NOTE = (
     "confidence_calibrated = realized hit-rate mapping of the raw confidence "
     "(bucket-level, monotone/PAV, from the daily signal_calibration snapshot; "
     "market-level fallback when the interval lacks 200+ judged samples). "
-    "Raw confidence is a ranking heuristic, NOT a probability (see "
-    "get_signal_calibration); use confidence_calibrated as the probability-like "
-    "quantity. null = no measured mapping available (never fabricated), including "
+    "Raw confidence is an uncalibrated ranking heuristic (see get_signal_calibration); "
+    "read confidence_calibrated as the past hit rate of that bucket, not a forecast for "
+    "this signal. null = no measured mapping available (never fabricated), including "
     "intervals whose judgments are withheld as an artifact (see "
     "get_signal_calibration intervals[*].quality)."
 )

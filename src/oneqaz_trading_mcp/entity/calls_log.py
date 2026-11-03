@@ -42,6 +42,18 @@ QUESTION_MAX_CHARS = 500
 INPUT_MAX_CHARS = 100
 QUESTION_TTL_DAYS = 30
 PURGE_EVERY_SEC = 6 * 3600
+# 시각 정밀도 (처리방침 개정 결정 P1, 2026-10-18 사용자 승인): 원장 시각을 시(hour) 단위로 내려 저장한다.
+# 초 단위면 mcp_requests.ts(같은 epoch 초, IP 12개월 보관)와 시각으로 맞춰 질문 원문을 IP 에 다시 이을 수 있다.
+# created_at 도 같은 값으로 넣는다(기본값 now() 는 초 단위라 같은 구멍이 된다).
+# ⚠️ 한계: id(BIGSERIAL) 순서는 남는다 — 같은 시간대 안의 도착 순서로 맞추는 것까지 막지는 않는다.
+#    처리방침 문안은 그래서 '분리 저장·시 단위 내림' 사실만 적고 '연결 불가' 를 주장하지 않는다.
+TS_BUCKET_SEC = 3600
+
+
+def bucket_ts(ts: Any) -> int:
+    """epoch 초 → 그 시(hour)의 시작 epoch 초."""
+    t = int(ts)
+    return t - t % TS_BUCKET_SEC
 
 _ON = ("1", "on", "true", "yes")
 
@@ -123,6 +135,11 @@ def build_entry(tool: str, response: Dict[str, Any], *, input_value: Any, market
         "question": None,
         "question_type": None,
     }
+    if tool == "get_news_context" and ent.get("type") != "news":
+        # 뉴스 id 가 아닌 입력 = 자유 키워드라 질문 원문과 같은 부류다. 30일 정리 대상(question)과 달리 input_value 는
+        # 보존 정리가 없으므로 원문을 싣지 않는다(2026-10-18) — 해석 실패·조회 실패 입력도 같다. 길이만 남긴다.
+        entry["input_value"] = f"[keyword len={len(str(input_value or '').strip())}]"
+        entry["entity_id"] = "news_query" if ent.get("type") == "news_query" else None
     if q and question_enabled():
         entry["question"] = q[:QUESTION_MAX_CHARS]
         entry["question_type"] = classify_question(q)
@@ -151,8 +168,8 @@ _INSERT_SQL = (
     "INSERT INTO mcp_entity_calls "
     "(ts, tool, input_value, market_param, limit_param, resolution, matched_by, coverage, entity_type, "
     " entity_market, entity_id, candidates, links_returned, links_total, sections, gap_reasons, "
-    " traffic_class, question_provided, question, question_type) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?)"
+    " traffic_class, question_provided, question, question_type, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?, to_timestamp(?))"
 )
 _PURGE_SQL = (
     "UPDATE mcp_entity_calls SET question = NULL, question_purged_at = ? "
@@ -175,14 +192,16 @@ class EntityCallsWriter(AnalyticsWriter):
         if not entry:
             return
         try:
+            hour = bucket_ts(ts)  # P1 — ts·created_at 모두 시 단위
             row = (
-                int(ts), entry["tool"], entry.get("input_value"), entry.get("market_param"),
+                hour, entry["tool"], entry.get("input_value"), entry.get("market_param"),
                 entry.get("limit_param"), entry.get("resolution"), entry.get("matched_by"),
                 entry.get("coverage"), entry.get("entity_type"), entry.get("entity_market"),
                 entry.get("entity_id"), entry.get("candidates"), entry.get("links_returned"),
                 entry.get("links_total"), json.dumps(entry.get("sections") or {}, ensure_ascii=False),
                 json.dumps(entry.get("gap_reasons") or [], ensure_ascii=False), (traffic_class or "")[:20],
                 bool(entry.get("question_provided")), entry.get("question"), entry.get("question_type"),
+                hour,
             )
         except Exception:  # 행 조립 실패 = 코드 결함 — 크게 남기고 요청은 계속
             logger.error("entity calls 행 조립 실패(코드 결함)", exc_info=True)

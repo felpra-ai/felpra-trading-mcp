@@ -93,8 +93,14 @@ def _build_signal_gauge_v2() -> Dict[str, Any]:
         avg_chg = float(row["avg_chg"]) if row["avg_chg"] is not None else None
         avg24 = float(row["avg_chg_24h"]) if row["avg_chg_24h"] is not None else None
         out["markets"][mkt] = {
+            # [2026-10-18 첫접촉 진단 §15 ⑥] 이 게이지는 엔진 BUY 라벨이 아니라 원장의 UP 판정
+            #   (predicted_direction='UP' = 점수 부호 positive)을 센다 — 이름을 사실대로. 구 이름 buy_* 는
+            #   내부 주체 호환으로만 남기고 외부 응답에서는 뺀다.
+            "up_judged": judged,
+            "up_hit_rate": round(hits / judged, 4) if judged else None,
             "buy_judged": judged,
             "buy_hit_rate": round(hits / judged, 4) if judged else None,
+            "_external": {"buy_judged": None, "buy_hit_rate": None},
             "avg_change_pct": round(avg_chg, 4) if avg_chg is not None else None,
             "judged_24h": int(row["judged_24h"] or 0),
             "avg_change_pct_24h": round(avg24, 4) if avg24 is not None else None,
@@ -104,10 +110,11 @@ def _build_signal_gauge_v2() -> Dict[str, Any]:
     out["interpretation"] = (
         "Signal-level honest gauge (single 'combined' judgment stream — no duplicate "
         "counting; the pre-2026-08-18 signal gauge mixed 5 streams and overcounted). "
-        "net_expected_24h_pct = mean realized 24h change of BUY signals minus an assumed "
-        "round-trip fee. Negative net = no exploitable edge at that horizon after costs, "
-        "regardless of hit rate. This is the signal-side complement to the macro-forecast "
-        "cells above; both are measured on live, timestamped ledgers."
+        "up_judged/up_hit_rate count the ledger's UP calls (predicted_direction='UP', i.e. "
+        "positive score bias). net_expected_24h_pct = mean realized 24h change of those UP "
+        "calls minus an assumed round-trip fee. Negative net = no exploitable edge at that "
+        "horizon after costs, regardless of hit rate. This is the signal-side complement to "
+        "the macro-forecast cells above; both are measured on live, timestamped ledgers."
     )
     return out
 
@@ -120,7 +127,7 @@ _KNOWN_BIASES = {
     "disclosure_policy": (
         "Self-measured defects with coordinates, discovered by our own adversarial "
         "audits. Published deliberately: a data source that hides its biases cannot be "
-        "trusted on its successes. Each entry carries the measurement date and, where "
+        "trusted on its successes. Each item carries the measurement date and, where "
         "applicable, the mitigation and its policy tag (cohort-splittable in trade data)."
     ),
     "entries": [
@@ -135,8 +142,8 @@ _KNOWN_BIASES = {
                 "best candidates."
             ),
             "mitigation": (
-                "Buy-side derate gate since 2026-08-18 (tail entries blocked unless "
-                "pattern evidence n>=30 & win>=0.55). Signal-level measurement continues "
+                "Paper-trading derate gate since 2026-08-18 (new positions in the tail are "
+                "blocked unless pattern evidence n>=30 & win>=0.55). Signal-level measurement continues "
                 "unfiltered on the calibration scoreboard, so the defect and its "
                 "mitigation remain independently verifiable."
             ),
@@ -158,7 +165,7 @@ _KNOWN_BIASES = {
             "found": "2026-08-18",
             "status": "disclosed (no mitigation claimed)",
             "what": (
-                "As of mid-Aug 2026, coin BUY signals show ~zero gross edge at the "
+                "As of mid-Aug 2026, coin UP-call (positive score) signals show ~zero gross edge at the "
                 "judgment horizon and negative 24h drift net of fees; kr/us show "
                 "positive 24h net (+0.3-0.4% gross ~0.28-0.37% net at assumed fees). "
                 "Edges are regime-dependent and can disappear; we publish this rather "

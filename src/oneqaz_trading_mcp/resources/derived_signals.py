@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from oneqaz_trading_mcp.config import (
     CACHE_TTL_MARKET_STATUS,
@@ -211,7 +211,7 @@ def _load_regime_transition_probs(market_id: str) -> Dict[str, Any]:
                 entity_type="market",
                 explanation_type="mcp_regime_transition_probs",
                 as_of_time=rows[0]["computed_at"] if rows else None,
-                headline=f"{market_id} 레짐 전환 확률",
+                headline=f"{market_id} 레짐 전환 빈도(과거 기록)",
                 why_text=summary,
                 bullet_points=[
                     f"현재 레짐={current or '알수없음'}",
@@ -550,31 +550,36 @@ def _load_all_derived_signals(market_id: str) -> Dict[str, Any]:
 # AI Summary
 # ═══════════════════════════════════════════════════════════════════
 
-def _ai_summary_derived(data: dict) -> str:
+# (블록 키, 행 목록 키, 문구) — derived/all 은 블록이 중첩되고, 개별 resource 는 평면이다.
+_DERIVED_PARTS = (
+    ("event_leading", "scores", "이벤트그룹 {}건"),
+    ("regime_transitions", "transitions", "레짐전환 {}건"),
+    ("cross_decoupling", "pairs", "디커플링 {}쌍"),
+    ("reaction_speed", "speed_bands", "반응속도 {}건"),
+    ("strategy_fitness", "fitness", "전략적합도 {}건"),
+)
+
+
+def _ai_summary_derived(data: dict, kind: Optional[str] = None) -> str:
+    """[2026-10-18 첫접촉] 개별 resource 는 평면 모양이라 종전 요약(중첩 키만 봄)이 행이 있어도 '데이터 없음' 이었다.
+
+    kind 가 주어지면 그 블록 하나를 평면으로 센다. 없으면 derived/all(중첩)로 센다.
+    """
     parts = []
-    el = data.get("event_leading", {})
-    if el and not el.get("error"):
-        scores = el.get("scores", [])
-        # [2026-09-18 Ticket A] "선행점수" → 커버리지 서술.
-        parts.append(f"이벤트그룹 {len(scores)}건")
-    rt = data.get("regime_transitions", {})
-    if rt and not rt.get("error"):
-        transitions = rt.get("transitions", [])
-        parts.append(f"레짐전환 {len(transitions)}건")
-    cd = data.get("cross_decoupling", {})
-    if cd and not cd.get("error"):
-        pairs = cd.get("pairs", [])
-        parts.append(f"디커플링 {len(pairs)}쌍")
-    rs = data.get("reaction_speed", {})
-    if rs and not rs.get("error"):
-        bands = rs.get("speed_bands", [])
-        parts.append(f"반응속도 {len(bands)}건")
-    sf = data.get("strategy_fitness", {})
-    if sf and not sf.get("error"):
-        scores = sf.get("scores", [])
-        parts.append(f"전략적합도 {len(scores)}건")
+    for block, rows_key, tmpl in _DERIVED_PARTS:
+        if kind is not None and block != kind:
+            continue
+        src = data if kind is not None else data.get(block, {})
+        if src and isinstance(src, dict) and not src.get("error"):
+            rows = src.get(rows_key)
+            if isinstance(rows, list):
+                parts.append(tmpl.format(len(rows)))
     market_id = data.get("market_id", "")
-    return f"{market_id} 파생시그널: {', '.join(parts) if parts else '데이터 없음'}."
+    return f"{market_id} 파생시그널: {', '.join(parts) if parts else '데이터 없음'}.".strip()
+
+
+def _derived_summary(kind: str):
+    return lambda d: _ai_summary_derived(d, kind)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -586,13 +591,13 @@ def register_derived_signals_resources(mcp, cache):
 
     @mcp.resource("market://derived/event-leading")
     async def get_event_leading_scores():
-        """[역할] 뉴스 이벤트 그룹 커버리지 (UNVERIFIED — 선행 지표 계산 방법 감사 중, 선행·예측 능력의 근거 아님). [호출 시점] 뉴스 파이프라인 커버리지 점검 시. [선행 조건] external/causality 권장. [후속 추천] market://derived/reaction-speed. [주의] 데이터 축적 필요. leading_score/avg_lead_time_minutes/avg_anticipation_ratio/accuracy_pct 는 응답에서 제외됨. [출력 스키마] ai_summary 래핑. full_data: scores[{event_type,market_id,news_type,sample_count,computed_at}], withheld_fields[str], _contract{...}, _llm_summary(str). 최상위: verification_status(str), verification_note(str)."""
+        """[역할] 뉴스 이벤트 그룹 커버리지 (UNVERIFIED — 선행 지표 계산 방법 감사 중, 선행·예측 능력의 근거 아님). [호출 시점] 뉴스 파이프라인 커버리지 점검 시. [선행 조건] external/causality 을(를) 먼저 보면 좋다(선택). [후속 단계] market://derived/reaction-speed. [주의] 데이터 축적 필요. leading_score/avg_lead_time_minutes/avg_anticipation_ratio/accuracy_pct 는 응답에서 제외됨. [출력 스키마] ai_summary 래핑. full_data: scores[{event_type,market_id,news_type,sample_count,computed_at}], withheld_fields[str], _contract{...}, _llm_summary(str). 최상위: verification_status(str), verification_note(str)."""
         cache_key = "derived_event_leading"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
         if cached:
             return to_resource_text(cached)
         data = await asyncio.to_thread(_load_event_leading_scores)
-        data = wrap_with_ai_summary(data, "event_leading_scores", _ai_summary_derived)
+        data = wrap_with_ai_summary(data, "event_leading_scores", _derived_summary("event_leading"))
         # [2026-09-18 Ticket A] tool 과 동일한 검증 상태 표식.
         from oneqaz_trading_mcp.verification import mark_unverified
         data = mark_unverified(data)
@@ -601,55 +606,55 @@ def register_derived_signals_resources(mcp, cache):
 
     @mcp.resource("market://{market_id}/derived/regime-transitions")
     async def get_regime_transition_probs(market_id: str):
-        """[역할] 레짐 전환 확률(현재→다른 레짐 전환 가능성). [호출 시점] 레짐 변화 사전 감지 시. [선행 조건] market://{market_id}/status 권장. [후속 추천] market://global/summary, strategy-fitness. [주의] regime_transition_probs 기반. [출력 스키마] ai_summary 래핑. full_data: market_id(str), current_regime(str), transitions[{current_regime,next_regime,probability,avg_duration_hours,cross_market_boost,confidence}], _contract{...}, _llm_summary(str)."""
+        """[역할] 레짐 전환 빈도(과거 기록에서 현재 레짐 다음에 각 레짐이 나온 비율 — 앞으로의 가능성이 아니다). [호출 시점] 레짐 전환 이력 확인 시. [선행 조건] market://{market_id}/status 을(를) 먼저 보면 좋다(선택). [후속 단계] market://global/summary, strategy-fitness. [주의] regime_transition_probs 기반. [출력 스키마] ai_summary 래핑. full_data: market_id(str), current_regime(str), transitions[{current_regime,next_regime,probability,avg_duration_hours,cross_market_boost,confidence}], _contract{...}, _llm_summary(str)."""
         cache_key = f"derived_regime_trans_{market_id}"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
         if cached:
             return to_resource_text(cached)
         data = await asyncio.to_thread(_load_regime_transition_probs, market_id)
-        data = wrap_with_ai_summary(data, "regime_transition_probs", _ai_summary_derived)
+        data = wrap_with_ai_summary(data, "regime_transition_probs", _derived_summary("regime_transitions"))
         cache.set(cache_key, data)
         return to_resource_text(data)
 
     @mcp.resource("market://derived/cross-decoupling")
     async def get_cross_market_decoupling():
-        """[역할] 크로스마켓 디커플링 지수(상관 시장간 이탈 감지). [호출 시점] 교차시장 이상 징후 감지 시. [선행 조건] market://unified/cross-market 권장. [후속 추천] market://global/summary. [주의] 계산 데이터 없으면 빈 결과. [출력 스키마] ai_summary 래핑. full_data: pairs[{source_market,target_market,decoupling_index,correlation_breakdown,regime_divergence,timing_lag_divergence}], overall_decoupling(float), _contract{...}, _llm_summary(str)."""
+        """[역할] 크로스마켓 디커플링 지수(상관 시장간 이탈 감지). [호출 시점] 교차시장 이상 징후 감지 시. [선행 조건] market://unified/cross-market 을(를) 먼저 보면 좋다(선택). [후속 단계] market://global/summary. [주의] 계산 데이터 없으면 빈 결과. [출력 스키마] ai_summary 래핑. full_data: pairs[{source_market,target_market,decoupling_index,correlation_breakdown,regime_divergence,timing_lag_divergence}], overall_decoupling(float), _contract{...}, _llm_summary(str)."""
         cache_key = "derived_cross_decoupling"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
         if cached:
             return to_resource_text(cached)
         data = await asyncio.to_thread(_load_cross_market_decoupling)
-        data = wrap_with_ai_summary(data, "cross_market_decoupling", _ai_summary_derived)
+        data = wrap_with_ai_summary(data, "cross_market_decoupling", _derived_summary("cross_decoupling"))
         cache.set(cache_key, data)
         return to_resource_text(data)
 
     @mcp.resource("market://derived/reaction-speed")
     async def get_news_reaction_speed():
-        """[역할] 뉴스 반응 속도(시장의 뉴스 반응 시간/정확도). [호출 시점] 뉴스 기반 매매 타이밍 최적화 시. [선행 조건] external/summary 권장. [후속 추천] market://derived/event-leading. [주의] news_reaction_speed 기반. [출력 스키마] ai_summary 래핑. full_data: speed_bands[{news_type,market_id,speed_band,count,avg_reaction_score,avg_lag_minutes,absorption_time_minutes}] (direction_accuracy 는 2026-09-22 제거 — 동어반복이라 구조상 항상 1.0 이었다), _contract{...}, _llm_summary(str)."""
+        """[역할] 뉴스 반응 속도(시장의 뉴스 반응 시간/정확도). [호출 시점] 뉴스 기반 매매 타이밍 최적화 시. [선행 조건] external/summary 을(를) 먼저 보면 좋다(선택). [후속 단계] market://derived/cross-decoupling. [주의] news_reaction_speed 기반. [출력 스키마] ai_summary 래핑. full_data: speed_bands[{news_type,market_id,speed_band,count,avg_reaction_score,avg_lag_minutes,absorption_time_minutes}] (direction_accuracy 는 2026-09-22 제거 — 동어반복이라 구조상 항상 1.0 이었다), _contract{...}, _llm_summary(str)."""
         cache_key = "derived_reaction_speed"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
         if cached:
             return to_resource_text(cached)
         data = await asyncio.to_thread(_load_news_reaction_speed)
-        data = wrap_with_ai_summary(data, "news_reaction_speed", _ai_summary_derived)
+        data = wrap_with_ai_summary(data, "news_reaction_speed", _derived_summary("reaction_speed"))
         cache.set(cache_key, data)
         return to_resource_text(data)
 
     @mcp.resource("market://{market_id}/derived/strategy-fitness")
     async def get_strategy_fitness(market_id: str):
-        """[역할] 전략 적합도 점수(현재 레짐에 각 전략의 적합도). [호출 시점] 전략 선택/전환 결정 시. [선행 조건] market://{market_id}/status, regime-transitions 권장. [후속 추천] get_strategy_distribution. [주의] agent_history 기반. 거래 이력 필요. [출력 스키마] ai_summary 래핑. full_data: market_id(str), fitness[{regime,strategy_role,fitness_score,historical_win_rate,regime_match_score,transition_risk,confidence,recommended_action}], prefer_count(int), avoid_count(int), _contract{...}, _llm_summary(str)."""
+        """[역할] 전략 적합도 점수(현재 레짐에 각 전략의 적합도). [호출 시점] 전략 선택/전환 결정 시. [선행 조건] market://{market_id}/status, regime-transitions 을(를) 먼저 보면 좋다(선택). [후속 단계] market://{market_id}/signals/summary. [주의] agent_history 기반. 거래 이력 필요. [출력 스키마] ai_summary 래핑. full_data: market_id(str), fitness[{regime,strategy_role,fitness_score,historical_win_rate,regime_match_score,transition_risk,confidence,recommended_action}], prefer_count(int), avoid_count(int), _contract{...}, _llm_summary(str)."""
         cache_key = f"derived_strategy_fitness_{market_id}"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
         if cached:
             return to_resource_text(cached)
         data = await asyncio.to_thread(_load_strategy_fitness, market_id)
-        data = wrap_with_ai_summary(data, "strategy_fitness", _ai_summary_derived)
+        data = wrap_with_ai_summary(data, "strategy_fitness", _derived_summary("strategy_fitness"))
         cache.set(cache_key, data)
         return to_resource_text(data)
 
     @mcp.resource("market://{market_id}/derived/all")
     async def get_all_derived_signals(market_id: str):
-        """[역할] 5가지 파생 시그널을 한번에 반환. [호출 시점] 파생 시그널 전체 파악 시. 개별 5회 호출 대체. [선행 조건] market://{market_id}/status 권장. [후속 추천] 개별 Resource로 상세 drill-down. [주의] 순차 호출로 응답 느릴 수 있음. TTL=60초. event_leading_scores 블록은 UNVERIFIED (선행 지표 계산 방법 감사 중 — 선행·예측 능력의 근거 아님, 수치 필드 비노출). [출력 스키마] ai_summary 래핑. full_data: market_id(str), event_leading_scores{scores[{event_type,market_id,news_type,sample_count,computed_at}],withheld_fields[str]}, regime_transition_probs{current_regime,transitions[...]}, cross_market_decoupling{pairs[...],overall_decoupling}, news_reaction_speed{speed_bands[...]}, strategy_fitness{fitness[...]}, _contract{...}, _llm_summary(str). 최상위: verification_status(str), verification_note(str)."""
+        """[역할] 5가지 파생 시그널을 한번에 반환. [호출 시점] 파생 시그널 전체 파악 시. 개별 5회 호출 대체. [선행 조건] market://{market_id}/status 을(를) 먼저 보면 좋다(선택). [후속 단계] 개별 Resource로 상세 drill-down. [주의] 순차 호출로 응답 느릴 수 있음. TTL=60초. event_leading_scores 블록은 UNVERIFIED (선행 지표 계산 방법 감사 중 — 선행·예측 능력의 근거 아님, 수치 필드 비노출). [출력 스키마] ai_summary 래핑. full_data: market_id(str), event_leading_scores{scores[{event_type,market_id,news_type,sample_count,computed_at}],withheld_fields[str]}, regime_transition_probs{current_regime,transitions[...]}, cross_market_decoupling{pairs[...],overall_decoupling}, news_reaction_speed{speed_bands[...]}, strategy_fitness{fitness[...]}, _contract{...}, _llm_summary(str). 최상위: verification_status(str), verification_note(str)."""
         cache_key = f"derived_all_{market_id}"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
         if cached:

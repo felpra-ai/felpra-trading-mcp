@@ -15,6 +15,8 @@ get_trade_outcomes_bulk: 예측→거래→결과 3단 체인을 cursor 페이�
 
 from __future__ import annotations
 
+from oneqaz_trading_mcp.compliance import INTERPRETATION  # [2026-10-28 첫접촉 1-b probe 4] 해석 지침 단일 소스
+
 import asyncio
 import logging
 import os
@@ -243,11 +245,7 @@ def _get_trade_outcomes_bulk(
                     "Daily immutable aggregates persist in signal_predictions_daily_archive. "
                     "Trades are kept long-term."
                 ),
-                "interpretation": (
-                    "Prediction -> trade -> outcome chain for offline backtesting: entry/exit prices "
-                    "and profit_loss_pct are the realized paper outcomes of the system's own signals, "
-                    "with entry-time regime and sizing metadata."
-                ),
+                "interpretation": INTERPRETATION["get_trade_outcomes_bulk"],
             },
         }
     except Exception as exc:
@@ -292,7 +290,7 @@ def _na_bulk(data: Dict[str, Any]) -> list:
 def register_bulk_export_tools(mcp, cache):
     """벌크 export tool 등록."""
 
-    @mcp.tool(title='Trade Outcomes (Bulk Export)', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Trade Outcomes (Bulk Export)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_trade_outcomes_bulk(
         market: Annotated[str, Field(
             description='"crypto" (default) / "kr_stock" / "us_stock"'
@@ -311,7 +309,7 @@ def register_bulk_export_tools(mcp, cache):
         """
         Purpose: Cursor-paginated bulk export of the prediction -> trade -> outcome chain —
             paper trades with realized P&L, each linked (best-effort, same-symbol 2h window)
-            to the signal prediction that preceded entry. Built for pipeline consumers who
+            to the signal prediction recorded before the position was opened. Built for pipeline consumers who
             need offline backtesting data, not conversational snippets.
         Triggers: "give me your full trade history for backtesting", "bulk export trades",
             "예측이 실제 매매 성과로 이어졌는지 원데이터로 검증하고 싶다", "download outcomes".

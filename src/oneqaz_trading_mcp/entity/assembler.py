@@ -56,6 +56,7 @@ def assemble(*, tool: str, entity: Optional[Dict[str, Any]], resolution: Dict[st
              totals: Optional[Dict[str, int]] = None, limits: Dict[str, int],
              gaps: List[Dict[str, str]], headline: List[Dict[str, Any]],
              data_as_of: Optional[str], session_state: Optional[str], basis: Optional[str],
+             data_through: Optional[str] = None, computed_at: Optional[str] = None,
              extra_interpretation: Optional[List[str]] = None,
              order_note: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """섹션 정렬·잘림·개수 표기, 빈 섹션 ↔ gaps 대응 보장, meta 조립. 반환 dict 의 키 순서가 응답 순서다."""
@@ -112,6 +113,12 @@ def assemble(*, tool: str, entity: Optional[Dict[str, Any]], resolution: Dict[st
         "basis": basis,
         "sections": counts,
     }
+    # [2026-10-21 카나리 T-02 · S13] 구조 기반 응답: data_through = 데이터 세션(현지 날짜), computed_at = 분석 실행 시각.
+    #   data_as_of·data_age_seconds 는 종전대로(계산 시각 기준) — 하위호환. headline as_of 는 data_through 를 쓴다.
+    if data_through:
+        meta["data_through"] = data_through
+    if computed_at:
+        meta["computed_at"] = computed_at
     if order_note:
         meta["order_by"] = order_note
     meta["interpretation"] = interp
@@ -171,11 +178,12 @@ def check_response(resp: Dict[str, Any], *, min_n: Optional[Dict[str, int]] = No
 
     min_n: source_table → 최소 n (E3). 기본 = 원천 writer 저장 기준.
     """
-    from oneqaz_trading_mcp.entity.links import CROSS_LAYER_MIN_N, PEER_MIN_N, SECTOR_MIN_N
+    from oneqaz_trading_mcp.entity.links import CROSS_LAYER_MIN_N, MACRO_GRAPH_MIN_N, PEER_MIN_N, SECTOR_MIN_N
     min_n = min_n or {
         "agent_history.symbol_peer_links": PEER_MIN_N,
         "agent_history.cross_layer_links": CROSS_LAYER_MIN_N,
         "agent_history.sector_correlation_matrix": SECTOR_MIN_N,
+        "agent_history.macro_causality_graph": MACRO_GRAPH_MIN_N,
     }
     v: List[str] = []
     if resp.get("error") is True:

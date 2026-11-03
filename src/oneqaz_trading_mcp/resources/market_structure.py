@@ -26,7 +26,7 @@ from oneqaz_trading_mcp.config import (
     get_analysis_db_path,
     connect_readonly,
 )
-from oneqaz_trading_mcp.resources.resource_response import to_resource_text, mcp_error, MCPErrorCode, MCPErrorAction, wrap_with_ai_summary
+from oneqaz_trading_mcp.resources.resource_response import to_resource_text, mcp_error, MCPErrorCode, MCPErrorAction, wrap_with_ai_summary, wrap_flat
 
 logger = logging.getLogger("MarketMCP")
 
@@ -164,20 +164,25 @@ def read_market_structure_group(market_id: str, group_id: str) -> str:
             f"Group '{group_id}' not found in {market_id}",
             action=MCPErrorAction.FALLBACK,
             fallback_tool=f"market://{market_id}/structure",
-            fallback_note="시장 구조에서 유효한 group_id 목록 확인",
+            fallback_note="시장 구조에서 사용 가능한 group_id 목록 확인",
         ))
-    group_data["market"] = market_id
-    group_data["groups"] = {group_id: group_data}
-    wrapped = wrap_with_ai_summary(group_data, "market_structure", _ai_summary_structure)
+    # [2026-10-18 첫접촉 §2-5] 종전 group_data["groups"] = {group_id: group_data} 는 자기 자신을 담아
+    #   JSON 직렬화가 순환 참조로 실패했고, 로더 결과(캐시 공유 가능)를 제자리에서 바꿨다 → 새 dict 로 조립.
+    view = dict(group_data)
+    view["market"] = market_id
+    view["groups"] = {group_id: dict(group_data)}
+    wrapped = wrap_with_ai_summary(view, "market_structure", _ai_summary_structure)
     return to_resource_text(wrapped)
 
 
 def read_all_market_structures() -> str:
     """모든 시장의 구조 요약 조회."""
     result: Dict[str, Any] = {}
+    updated: Dict[str, Any] = {}
     for key in ("us_stock", "kr_stock", "crypto"):
         data = _load_structure_summary(key)
         if not data.get("error"):
+            updated[key] = data.get("updated_at")
             result[key] = {
                 "overall": data.get("overall"),
                 "groups": {
@@ -190,7 +195,22 @@ def read_all_market_structures() -> str:
                     for gid, g in data.get("groups", {}).items()
                 },
             }
+    # [2026-10-18 첫접촉 §2-5] 금지항목 5 envelope + 시장별 계산 시각 — 외부 주체에게만(내부 = 글로벌 에이전트
+    #   프롬프트 입력이라 10-20 동결 기간에 모양 불변). 최상위 키가 시장 id 라 envelope 는 평면·외부 전용.
+    result = wrap_flat(result, "market_structure_all", _ai_summary_structure_all)
+    if isinstance(result.get("_external"), dict):
+        result["_external"]["updated_at_by_market"] = updated
     return to_resource_text(result)
+
+
+def _ai_summary_structure_all(data: dict) -> str:
+    parts = []
+    for mid in ("us_stock", "kr_stock", "crypto"):
+        d = data.get(mid)
+        if isinstance(d, dict):
+            ov = d.get("overall") or {}
+            parts.append(f"{mid} 레짐={ov.get('regime', '?')} 그룹 {len(d.get('groups') or {})}개")
+    return "시장 구조(그룹·ETF 계층) 요약: " + ("; ".join(parts) if parts else "데이터 없음") + "."
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +222,7 @@ def register_market_structure_resources(mcp, cache):
 
     @mcp.resource("market://structure/all")
     async def get_all_structures() -> str:
-        """[역할] 모든 시장의 ETF/바스켓 구조 분석 요약. [호출 시점] 시장 구조 전체 파악 시. [선행 조건] 없음. [후속 추천] market://{market_id}/structure, market://global/summary. [주의] 구조 요약 JSON 없는 시장은 건너뜀. [출력 스키마] market_id→{overall{regime,score}, groups{group_id→{regime_dominant,regime_avg,confidence,timing_signal}}}."""
+        """[역할] 모든 시장의 ETF/바스켓 구조 분석 요약. [호출 시점] 시장 구조 전체 파악 시. [선행 조건] 없음. [후속 단계] market://{market_id}/structure, market://global/summary. [주의] 구조 요약 JSON 없는 시장은 건너뜀. [출력 스키마] market_id→{overall{regime,score}, groups{group_id→{regime_dominant,regime_avg,confidence,timing_signal}}}."""
         cache_key = "all_market_structures"
         cached = cache.get(cache_key, ttl=60)
         if cached:
@@ -226,7 +246,7 @@ def register_market_structure_resources(mcp, cache):
 
     @mcp.resource("market://{market_id}/structure")
     async def get_market_structure(market_id: str) -> str:
-        """[역할] 특정 시장의 ETF/바스켓 그룹 구조 분석. [호출 시점] 시장 내부 섹터/그룹 분석 시. [선행 조건] market://structure/all 존재 확인 권장. [후속 추천] market://{market_id}/structure/group/{group_id}. [주의] market_id=us_stock,kr_stock,crypto. [출력 스키마] ai_summary 래핑. full_data: market(str), overall{regime,score}, groups{group_id→{regime_dominant,regime_avg,confidence}}, concentration/index_spread/dominance/breadth/alt_strength{state,...}, _llm_summary(str)."""
+        """[역할] 특정 시장의 ETF/바스켓 그룹 구조 분석. [호출 시점] 시장 내부 섹터/그룹 분석 시. [선행 조건] market://structure/all 을 먼저 확인하면 좋다. [후속 단계] market://{market_id}/structure/group/{group_id}. [주의] market_id=us_stock,kr_stock,crypto. [출력 스키마] ai_summary 래핑. full_data: market(str), overall{regime,score}, groups{group_id→{regime_dominant,regime_avg,confidence}}, concentration/index_spread/dominance/breadth/alt_strength{state,...}, _llm_summary(str)."""
         cache_key = f"structure_{market_id}"
         cached = cache.get(cache_key, ttl=60)
         if cached:
@@ -250,7 +270,7 @@ def register_market_structure_resources(mcp, cache):
 
     @mcp.resource("market://{market_id}/structure/group/{group_id}")
     async def get_structure_group(market_id: str, group_id: str) -> str:
-        """[역할] 특정 그룹의 상세 구조 분석(심볼별 레짐/점수/방향). [호출 시점] 특정 섹터/그룹 개별 종목 현황 시. [선행 조건] market://{market_id}/structure에서 group_id 확인. [후속 추천] get_signals(market_id, coin). [주의] group_analysis.db 기반. [출력 스키마] ai_summary 래핑. full_data: market(str), groups{group_id→{regime_dominant,regime_avg,confidence,...}}, _llm_summary(str)."""
+        """[역할] 특정 그룹의 상세 구조 분석(심볼별 레짐/점수/방향). [호출 시점] 특정 섹터/그룹 개별 종목 현황 시. [선행 조건] market://{market_id}/structure에서 group_id 확인. [후속 단계] get_signals(market_id, coin). [주의] group_analysis.db 기반. [출력 스키마] ai_summary 래핑. full_data: market(str), groups{group_id→{regime_dominant,regime_avg,confidence,...}}, _llm_summary(str)."""
         try:
             loop = asyncio.get_running_loop()
             return await asyncio.wait_for(

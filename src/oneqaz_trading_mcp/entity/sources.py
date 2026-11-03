@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import math
@@ -267,6 +268,10 @@ def peer_links(market: str, symbol: str) -> Dict[str, Any]:
                      "SELECT max(computed_at) AS batch_at FROM agent_history.symbol_peer_links WHERE market = ?",
                      (ah,))
         batch_at = head[0]["batch_at"] if head else None
+        # [2026-10-23 ZD7(b)] 실행 원장이 있으면 '현재 배치' = 최신 실행이 쓴 링크
+        from oneqaz_trading_mcp.peer_link_meta import LATEST_RUN_SQL, batch_cutoff
+        _rr = _rows("agent_history", LATEST_RUN_SQL, (ah,))
+        run = dict(_rr[0]) if _rr else None
         rows = _rows(
             "agent_history",
             "SELECT symbol_lead, symbol_follow, lag_minutes, correlation, sample_size, computed_at "
@@ -274,12 +279,13 @@ def peer_links(market: str, symbol: str) -> Dict[str, Any]:
             (ah, symbol, symbol),
         )
         from oneqaz_trading_mcp.entity.session import epoch_from_any
-        b = epoch_from_any(batch_at)
+        b = epoch_from_any(batch_cutoff(run, batch_at))
         cur, old = [], []
         for r in rows:
             t = epoch_from_any(r["computed_at"])
-            (cur if (b is not None and t is not None and t >= b - 3600) else old).append(r)
-        return {"batch_at": batch_at, "rows": cur, "stale_rows": old, "market_has_any": batch_at is not None}
+            (cur if (b is not None and t is not None and t >= b) else old).append(r)
+        return {"batch_at": (run or {}).get("finished_at", batch_at), "rows": cur, "stale_rows": old,
+                "market_has_any": batch_at is not None, "run": run}
     return _cache.get_or_set(("peer", market, symbol), TTL_LINKS, _q)
 
 
@@ -353,7 +359,8 @@ def sector_pairs(market: str, group_id: str) -> Dict[str, Any]:
             "agent_history",
             "SELECT symbol_a, symbol_b, correlation, sample_size, lookback_days, interval, computed_at "
             "FROM agent_history.sector_correlation_matrix "
-            "WHERE market = ? AND computed_at >= ? - interval '1 hour' AND (symbol_a = ? OR symbol_b = ?)",
+            "WHERE market = ? AND computed_at >= ? - interval '1 hour' AND (symbol_a = ? OR symbol_b = ?) "
+            "AND correlation <> 'NaN'::float8",  # [10-20 K8 ①] NaN 상관 제외
             (ah, snap, group_id, group_id),
         )
         return {"snapshot_at": snap, "rows": rows, "in_snapshot": bool(rows)}
@@ -470,7 +477,10 @@ def macro_hypotheses(market: str) -> Dict[str, Any]:
     def _q():
         # 프로파일 모듈이 이 배포에 없으면(공개 패키지) ImportError 를 그대로 올린다. 아래 경로는 그 실패를
         # 에러 dict 로 감싸 RuntimeError(일시 장애)로 보이게 하므로, 상시 부재를 여기서 먼저 가른다.
-        import market.global_regime.profiles  # noqa: F401
+        # ⚠️ `import market.global_regime.profiles` 문장으로 쓰지 말 것 — 그 문장은 이 함수 안에 지역 이름 `market`
+        #    (패키지 모듈)을 묶어 바깥 인자 `market` 을 가린다. 2026-10-17 e53dadf 이후 시장 3곳 전부
+        #    "Invalid market_id=<module 'market'>" 로 실패해 get_market_context upstream 이 비어 있었다(10-18 probe 적발).
+        importlib.import_module("market.global_regime.profiles")
         from oneqaz_trading_mcp.tools.trust_layer import _get_macro_influence_map
         d = _get_macro_influence_map(market)
         if not isinstance(d, dict) or d.get("error"):
@@ -500,3 +510,154 @@ def macro_category_members() -> Dict[str, Dict[str, Optional[str]]]:
         return {str(r["symbol"]).upper(): {"category": r["market_id"], "name_ko": _real_name(r["symbol"], r["name_ko"])}
                 for r in rows}
     return _cache.get_or_set(("macro_members",), TTL_LINKS, _q)
+
+
+# ─── 거시 카테고리 (get_macro_context, 2026-10-18 2차 묶음) ──────────────────
+
+MASTER_TO_MARKET = {v: k for k, v in MASTER_SIGNAL.items()}
+AH_TO_MARKET = {v: k for k, v in AH_MARKET.items()}
+
+# 뉴스 주제 태그(news_events.macro_categories) → OneQAZ 거시 카테고리. 어휘가 다르다(모듈 경계 계약 —
+# CLAUDE.md 조용한 사망 ⑤). 뉴스 어휘 = bonds·commodities·equity·forex·general_macro·geopolitics·growth·rates
+# (2026-10-18 30일 실측). 정확 일치는 exact, 의미가 겹치는 것은 related 로 표기한다.
+#   rates = FOMC·기준금리·CPI·인플레이션 키워드(external_context/core/news_feed.py _macro_category_map) → bonds·inflation 에 related.
+#   credit·liquidity·vix·energy 에 해당하는 뉴스 주제 태그는 없다 → 이 카테고리의 뉴스는 gap(data_unavailable).
+MACRO_NEWS_TAGS: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "bonds": (("bonds", "exact"), ("rates", "related")),
+    "commodities": (("commodities", "exact"),),
+    "forex": (("forex", "exact"),),
+    "inflation": (("rates", "related"),),
+    "credit": (),
+    "liquidity": (),
+    "vix": (),
+    "energy": (),
+}
+
+
+def global_regime_categories() -> Optional[Dict[str, Any]]:
+    """{categories: {cat: block}, updated_at} — global_regime_summary.json (거시 카테고리 8종의 정본 목록)."""
+    def _build():
+        from oneqaz_trading_mcp.config import GLOBAL_REGIME_SUMMARY_JSON
+        if not GLOBAL_REGIME_SUMMARY_JSON.exists():
+            return None
+        with open(GLOBAL_REGIME_SUMMARY_JSON, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return {"categories": d.get("categories") or {}, "updated_at": d.get("updated_at")}
+    return _cache.get_or_set(("global_categories",), TTL_STRUCTURE, _build)
+
+
+def macro_graph_edges(category: str) -> List[Dict[str, Any]]:
+    """이 카테고리가 원인 또는 결과인 거시↔거시 lag 상관 행(NaN 포함 원행 — 거르기는 links 에서)."""
+    return _cache.get_or_set(("macro_graph", category), TTL_LINKS, lambda: _rows(
+        "agent_history",
+        "SELECT cause_category, effect_category, lag_days, correlation, sample_size, p_value, computed_at "
+        "FROM agent_history.macro_causality_graph WHERE cause_category = ? OR effect_category = ?",
+        (category, category),
+    ))
+
+
+def macro_influence_for_category(category: str) -> Dict[str, Any]:
+    """{cells: {master_market_id: cell}, tuned_at: {master_market_id: ts}} — get_macro_influence_map 과 같은 계산."""
+    def _q():
+        from oneqaz_trading_mcp.tools.trust_layer import _get_macro_influence_map
+        d = _get_macro_influence_map(None)
+        if not isinstance(d, dict) or d.get("error"):
+            raise RuntimeError(f"macro influence map unavailable: {d.get('reason') if isinstance(d, dict) else d}")
+        cells = (d.get("influence_map") or {}).get(category) or {}
+        tun = _rows("market_global",
+                    "SELECT target_market, max(last_backtest) AS t FROM market_global.backtest_tuning "
+                    "WHERE category = ? GROUP BY target_market", (category,))
+        return {"cells": cells, "tuned_at": {r["target_market"]: r["t"] for r in tun}}
+    return _cache.get_or_set(("macro_infl", category), TTL_LINKS, _q)
+
+
+def cross_layer_for_macro(category: str) -> List[Dict[str, Any]]:
+    """이 거시 카테고리의 구성 종목이 앞서는 종목 링크(전 시장). follow_market 은 행마다 다르다."""
+    return _cache.get_or_set(("cl_macro", category), TTL_LINKS, lambda: _rows(
+        "agent_history",
+        f"SELECT follow_market, {_CL_COLS} FROM agent_history.cross_layer_links "
+        "WHERE lead_layer = 'macro' AND lead_category = ?",
+        (category,),
+    ))
+
+
+def macro_news(tags: List[str], hours: int, limit: int) -> Dict[str, Any]:
+    """주제 태그가 붙은 뉴스. ⚠️ jsonb `?|` 연산자는 `?` 자리표시자 변환과 충돌한다 → jsonb_exists_any()."""
+    tags = sorted(set(tags))
+    if not tags:
+        return {"total": 0, "rows": []}
+
+    def _q():
+        where = ("jsonb_typeof(macro_categories) = 'array' AND jsonb_exists_any(macro_categories, ?::text[]) "
+                 "AND published_at > now() - make_interval(hours => ?)")
+        params = (tags, hours)
+        total = _rows("external_context",
+                      f"SELECT count(*) AS n FROM external_context.news_events WHERE {where}", params)
+        rows = _rows("external_context",
+                     f"SELECT {_NEWS_COLS}, macro_categories FROM external_context.news_events WHERE {where} "
+                     "ORDER BY published_at DESC LIMIT ?", (*params, limit))
+        return {"total": int(total[0]["n"]) if total else 0, "rows": rows}
+    return _cache.get_or_set(("macro_news", tuple(tags), hours, limit), TTL_NEWS, _q)
+
+
+# ─── 뉴스 (get_news_context) ────────────────────────────────────────────
+
+_NEWS_FULL_COLS = _NEWS_COLS + ", target_markets, macro_categories, cluster_id, macro_event_id"
+NEWS_KEYWORD_MIN = 2
+NEWS_KEYWORD_MAX = 60
+
+
+def news_by_id(news_id: str) -> Optional[Dict[str, Any]]:
+    def _q():
+        rows = _rows("external_context",
+                     f"SELECT {_NEWS_FULL_COLS} FROM external_context.news_events WHERE id = ?", (news_id,))
+        return rows[0] if rows else None
+    return _cache.get_or_set(("news_id", news_id), TTL_NEWS, _q)
+
+
+def news_cluster(cluster_id: str) -> Optional[Dict[str, Any]]:
+    def _q():
+        rows = _rows("external_context",
+                     "SELECT cluster_id, representative_news_id, event_count, first_published_at, last_published_at, "
+                     "updated_at FROM external_context.news_clusters WHERE cluster_id = ?", (cluster_id,))
+        return rows[0] if rows else None
+    return _cache.get_or_set(("news_cluster", cluster_id), TTL_NEWS, _q)
+
+
+def _like_pattern(keyword: str) -> str:
+    """ILIKE 패턴 — 입력의 와일드카드(%·_)와 이스케이프 문자를 글자 그대로 만든다(사용자 입력이 패턴이 되지 않게)."""
+    bs = chr(92)  # 백슬래시 — 셸·문자열 이스케이프를 거치며 개수가 바뀌는 사고를 막으려고 리터럴로 쓰지 않는다
+    k = keyword.replace(bs, bs + bs).replace("%", bs + "%").replace("_", bs + "_")
+    return f"%{k}%"
+
+
+def news_keyword(keyword: str, days: int, limit: int) -> Dict[str, Any]:
+    """{agg: [{k, v, n, last_at}], rows} — 제목(원문·영문)에 키워드가 든 뉴스의 태그 집계 + 최신 행.
+
+    비용 실측(2026-10-18, 실제 SQL): 7일 창 인덱스 스캔 67~171ms, 버퍼 약 2만(캐시). 창 상한 14일.
+    """
+    pat = _like_pattern(keyword)
+
+    def _q():
+        esc = "ESCAPE '" + chr(92) + "'"  # SQL: ESCAPE '\' (standard_conforming_strings=on 이라 백슬래시 1개가 글자 그대로)
+        where = ("published_at > now() - make_interval(days => ?) "
+                 f"AND (title ILIKE ? {esc} OR title_en ILIKE ? {esc})")
+        params = (days, pat, pat)
+        agg = _rows(
+            "external_context",
+            "WITH m AS MATERIALIZED (SELECT id, symbol, target_markets, macro_categories, published_at, source "
+            f"  FROM external_context.news_events WHERE {where}) "
+            "SELECT 'total' AS k, NULL::text AS v, count(*) AS n, max(published_at) AS last_at FROM m "
+            "UNION ALL SELECT 'market', t, count(*), max(m.published_at) FROM m, unnest(m.target_markets) t GROUP BY t "
+            "UNION ALL SELECT 'symbol', m.symbol || '|' || coalesce(m.target_markets[1], ''), count(*), "
+            "  max(m.published_at) FROM m WHERE coalesce(m.symbol, '') NOT IN ('', 'GLOBAL', 'GLOBAL_NEWS') GROUP BY 2 "
+            "UNION ALL SELECT 'tag', t, count(*), max(m.published_at) FROM m, jsonb_array_elements_text("
+            "  CASE WHEN jsonb_typeof(m.macro_categories) = 'array' THEN m.macro_categories ELSE '[]'::jsonb END) t "
+            "  GROUP BY t",
+            params,
+        )
+        rows = _rows("external_context",
+                     f"SELECT {_NEWS_FULL_COLS} FROM external_context.news_events WHERE {where} "
+                     "ORDER BY published_at DESC LIMIT ?", (*params, limit))
+        return {"agg": agg, "rows": rows}
+    return _cache.get_or_set(("news_kw", keyword.lower(), days, limit), TTL_NEWS, _q)

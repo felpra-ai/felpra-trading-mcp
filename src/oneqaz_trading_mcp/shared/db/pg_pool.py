@@ -62,6 +62,9 @@ KNOWN_SCHEMAS = frozenset({
     "market_us_struct",
     "crow",
     "mcp_analytics",
+    "news_v2",  # [2026-10-23] 뉴스 재설계 그림자 파이프라인 (shared/db/ddl/news_v2.sql)
+    "refdata",  # [2026-10-29] 기준 데이터 교차 매핑(crosswalk) — 정체성·외부 id·별칭·속성 (shared/db/ddl/refdata.sql)
+    "ops",  # [2026-10-25] Ops Observatory — 관측 collector 전용(ops_observatory/, 소유자 oneqaz_ops_owner, 쓰기 oneqaz_ops_writer; shared/db/ddl/ops.sql). 미러 노출 허용(D7 (a))
     "public",
 })
 

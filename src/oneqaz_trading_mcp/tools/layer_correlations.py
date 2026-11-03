@@ -81,7 +81,7 @@ async def get_sector_correlations(market_id: str = "us_stock",
     """[역할] 시장 내 ETF/그룹 상관 행렬 + 클러스터.
     [호출 시점] 분산 매매 / 비슷한 그룹 회피 결정 시.
     [선행 조건] 없음.
-    [후속 추천] get_symbol_peer_links (특정 그룹 내 종목별 lead-lag).
+    [후속 단계] get_symbol_peer_links (특정 그룹 내 종목별 lead-lag).
     [주의] 데이터는 6시간마다 갱신. 60일 lookback 기본.
     [출력 스키마] full_data: market_id, top_pairs[{a,b,corr,cluster_id,n}],
                   clusters[{cluster_id, size, intra_corr, members}], total_pairs(int)."""
@@ -101,19 +101,48 @@ async def get_sector_correlations(market_id: str = "us_stock",
             allowed_values=["crypto", "kr_stock", "us_stock"],
         )
 
+    # [2026-10-18 첫접촉 #4·T9 / 카나리 8-5] 최신 스냅샷만 · NaN·표본 미달 제외.
+    #   종전: 스냅샷 필터 없이 ORDER BY ABS(correlation) DESC — PG 는 NaN 을 최대로 정렬해 us top20 이 전부 NaN,
+    #   kr 은 06-26 ETF 단위 화석 행(n=8, ρ≈0.999)이 최신 스냅샷(n=117)을 밀어냈다. 클러스터는 실행마다 새 행이
+    #   쌓이는데(410+ 스냅샷) 전 기간 member_count 순으로 골라 같은 클러스터가 중복됐다.
+    #   경계·기준은 엔티티 어댑터(mcps/entity/sources.py sector_pairs · links.SECTOR_MIN_N)와 같다.
+    from oneqaz_trading_mcp.entity.links import SECTOR_MIN_N
     pg = _open_pg()
     try:
-        # top pairs
+        head = pg.execute(
+            "SELECT max(computed_at) AS snap FROM sector_correlation_matrix WHERE market = ?",
+            (market_id,),
+        ).fetchall()
+        snapshot_at = head[0]["snap"] if head else None
+        counts = pg.execute(
+            """
+            SELECT count(*) AS all_rows,
+                   count(*) FILTER (WHERE computed_at >= ? - interval '1 hour') AS snap_rows,
+                   count(*) FILTER (WHERE computed_at >= ? - interval '1 hour'
+                                      AND correlation = 'NaN'::float8) AS snap_nan,
+                   count(*) FILTER (WHERE computed_at >= ? - interval '1 hour'
+                                      AND correlation <> 'NaN'::float8
+                                      AND COALESCE(sample_size, 0) < ?) AS snap_low_n
+            FROM sector_correlation_matrix WHERE market = ?
+            """,
+            (snapshot_at, snapshot_at, snapshot_at, SECTOR_MIN_N, market_id),
+        ).fetchall() if snapshot_at is not None else []
+        c0 = counts[0] if counts else {}
+        all_rows = int(c0.get("all_rows") or 0) if c0 else 0
+        snap_rows = int(c0.get("snap_rows") or 0) if c0 else 0
+        snap_nan = int(c0.get("snap_nan") or 0) if c0 else 0
+        snap_low_n = int(c0.get("snap_low_n") or 0) if c0 else 0
         rows = pg.execute(
             """
             SELECT symbol_a, symbol_b, correlation, sample_size, cluster_id
             FROM sector_correlation_matrix
-            WHERE market = ?
+            WHERE market = ? AND computed_at >= ? - interval '1 hour'
+              AND correlation <> 'NaN'::float8 AND COALESCE(sample_size, 0) >= ?
             ORDER BY ABS(correlation) DESC
             LIMIT ?
             """,
-            (market_id, top_k),
-        ).fetchall()
+            (market_id, snapshot_at, SECTOR_MIN_N, top_k),
+        ).fetchall() if snapshot_at is not None else []
         pairs = [{
             "a": r["symbol_a"], "b": r["symbol_b"],
             "corr": float(r["correlation"]),
@@ -121,16 +150,17 @@ async def get_sector_correlations(market_id: str = "us_stock",
             "cluster_id": r["cluster_id"],
         } for r in rows]
 
-        # clusters
+        # clusters — 최신 스냅샷만(클러스터 표는 실행마다 새 행)
         cluster_rows = pg.execute(
             """
             SELECT cluster_id, member_count, avg_intra_corr, members
             FROM sector_clusters
             WHERE market = ?
+              AND computed_at >= (SELECT max(computed_at) FROM sector_clusters WHERE market = ?) - interval '1 hour'
             ORDER BY member_count DESC
             LIMIT 10
             """,
-            (market_id,),
+            (market_id, market_id),
         ).fetchall()
         clusters = []
         for r in cluster_rows:
@@ -142,30 +172,29 @@ async def get_sector_correlations(market_id: str = "us_stock",
                 try:
                     members = json.loads(members_raw) if members_raw else []
                 except Exception:
+                    logger.warning("sector_clusters members 파싱 실패 (%s cluster %s)", market_id, r["cluster_id"])
                     members = []
+            intra = r["avg_intra_corr"]
             clusters.append({
                 "cluster_id": int(r["cluster_id"]),
                 "size": int(r["member_count"] or 0),
-                "intra_corr": float(r["avg_intra_corr"] or 0.0),
+                "intra_corr": (float(intra) if intra is not None and intra == intra else None),
                 "members": members[:15],
             })
 
-        # 총 pair 수
-        total_row = pg.execute(
-            "SELECT COUNT(*) AS c FROM sector_correlation_matrix WHERE market = ?",
-            (market_id,),
-        ).fetchall()
-        total_pairs = int(total_row[0]["c"] or 0) if total_row else 0
+        total_pairs = snap_rows - snap_nan - snap_low_n
     finally:
         try:
             pg.close()
         except Exception:
             pass
 
-    summary_bits = [f"{market_id} sector graph: {total_pairs} pairs"]
+    summary_bits = [f"{market_id} sector graph (latest snapshot): {total_pairs} pairs with values"]
+    if snap_nan or snap_low_n:
+        summary_bits.append(f"{snap_nan} NaN + {snap_low_n} below n={SECTOR_MIN_N} not served")
     if pairs:
         top = pairs[0]
-        summary_bits.append(f"strongest {top['a']}↔{top['b']} ρ={top['corr']:.2f}")
+        summary_bits.append(f"top |ρ| {top['a']}↔{top['b']} ρ={top['corr']:+.2f} (n={top['n']})")
     if clusters:
         summary_bits.append(f"{len(clusters)} clusters (largest size={clusters[0]['size']})")
 
@@ -176,10 +205,22 @@ async def get_sector_correlations(market_id: str = "us_stock",
             "top_pairs": pairs,
             "clusters": clusters,
             "total_pairs": total_pairs,
+            "snapshot_at": snapshot_at.isoformat() if hasattr(snapshot_at, "isoformat") else snapshot_at,
+            "excluded": {
+                "nan_correlation": snap_nan,
+                "below_min_samples": snap_low_n,
+                "min_samples": SECTOR_MIN_N,
+                "older_snapshot_rows": max(all_rows - snap_rows, 0),
+            },
+            "basis": (
+                "Pearson correlation of daily group (sector/ETF basket) returns over the lookback, latest snapshot "
+                "only (rows within 1h of the newest computed_at). Older-snapshot rows, NaN values and pairs below "
+                "the writer's minimum sample size are not served. Correlation is co-movement, not causation."
+            ),
         },
         "trust_layer",
         lambda _d: _summary,
-        lambda _d: f"{market_id} 섹터 그래프 ({total_pairs}쌍)",
+        lambda _d: f"{market_id} 섹터 그래프 최신 스냅샷 값 있는 {total_pairs}쌍 (NaN {snap_nan}·표본 미달 {snap_low_n} 제외)",
         next_actions_fn=_next_actions_imports()["sector"],
         followup_questions_fn=_followup_imports()["sector"],
     )
@@ -192,22 +233,30 @@ async def get_macro_causality_graph(min_abs_corr: float = 0.15,
     """[역할] 거시 카테고리 (bonds/vix/forex/credit/inflation/liquidity) 간 lag-aware 인과.
     [호출 시점] 거시 사건 발생 시 다른 카테고리에 미치는 영향 사전 평가.
     [선행 조건] 없음.
-    [후속 추천] get_macro_influence_map (시장 영향).
+    [후속 단계] get_macro_influence_map (시장 영향).
     [주의] Pearson 기반 상관. p-value < 0.05, |corr| >= 0.15 이 의미있는 신호.
     [출력 스키마] full_data: edges[{cause,effect,lag_days,corr,p,n}],
                   total_edges, significant_count."""
+    # [2026-10-18 첫접촉 T10] NaN 제외·계수 — 종전 total_edges=210 중 200 이 NaN 이었고, PG 는 NaN 을 최대로
+    #   정렬·비교하므로 `ABS(correlation) >= ?` 를 NaN 이 통과했다(p 가 NULL 이면 유의 목록에도 섞였다).
     pg = _open_pg()
     try:
         rows = pg.execute(
             """
             SELECT cause_category, effect_category, lag_days,
-                   correlation, p_value, sample_size
+                   correlation, p_value, sample_size, computed_at
             FROM macro_causality_graph
-            WHERE ABS(correlation) >= ? AND (p_value IS NULL OR p_value < ?)
+            WHERE correlation <> 'NaN'::float8
+              AND ABS(correlation) >= ?
+              AND (p_value IS NULL OR (p_value <> 'NaN'::float8 AND p_value < ?))
             ORDER BY ABS(correlation) DESC
             LIMIT 50
             """,
             (min_abs_corr, max_p_value),
+        ).fetchall()
+        cnt = pg.execute(
+            "SELECT count(*) AS c, count(*) FILTER (WHERE correlation = 'NaN'::float8) AS nan_c, "
+            "max(computed_at) AS computed_at FROM macro_causality_graph"
         ).fetchall()
         edges = [{
             "cause": r["cause_category"],
@@ -218,17 +267,18 @@ async def get_macro_causality_graph(min_abs_corr: float = 0.15,
             "n": int(r["sample_size"] or 0),
         } for r in rows]
 
-        total_row = pg.execute(
-            "SELECT COUNT(*) AS c FROM macro_causality_graph"
-        ).fetchall()
-        total = int(total_row[0]["c"] or 0) if total_row else 0
+        all_edges = int(cnt[0]["c"] or 0) if cnt else 0
+        nan_edges = int(cnt[0]["nan_c"] or 0) if cnt else 0
+        computed_at = cnt[0]["computed_at"] if cnt else None
+        total = all_edges - nan_edges
     finally:
         try:
             pg.close()
         except Exception:
             pass
 
-    summary_bits = [f"macro causality: {total} edges, {len(edges)} significant"]
+    summary_bits = [f"macro causality: {total} edges with values ({nan_edges} NaN not served), "
+                    f"{len(edges)} pass |ρ|≥{min_abs_corr} & p<{max_p_value}"]
     if edges:
         top = edges[0]
         summary_bits.append(
@@ -237,10 +287,19 @@ async def get_macro_causality_graph(min_abs_corr: float = 0.15,
 
     _summary = " / ".join(summary_bits)
     return wrap_tool_response(
-        {"edges": edges, "total_edges": total, "significant_count": len(edges)},
+        {
+            "edges": edges, "total_edges": total, "significant_count": len(edges),
+            "nan_edges_excluded": nan_edges,
+            "computed_at": computed_at.isoformat() if hasattr(computed_at, "isoformat") else computed_at,
+            "basis": (
+                "Lagged Pearson correlation between macro category series with a p-value filter. A correlation "
+                "edge is a hypothesis about timing, not evidence of causation or of predictive skill. NaN edges "
+                "(insufficient variance or samples) are counted in nan_edges_excluded and not served."
+            ),
+        },
         "trust_layer",
         lambda _d: _summary,
-        lambda _d: f"거시 인과 그래프 ({len(edges)}개 유의)",
+        lambda _d: f"거시 상관 그래프 (값 있는 {total}개 중 필터 통과 {len(edges)}개, NaN {nan_edges}개 제외)",
         next_actions_fn=_next_actions_imports()["macro_causality"],
         followup_questions_fn=_followup_imports()["macro_causality"],
     )
@@ -254,7 +313,7 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
     """[역할] 종목 간 lead-lag 관계. symbol 지정 시 그 종목이 lead 또는 follow 인 peer 만.
     [호출 시점] 매매 결정 시 peer 의 선행 신호 활용.
     [선행 조건] symbol 은 옵션. 없으면 시장 전체 top.
-    [후속 추천] get_signal_detail (peer 의 시그널 세부).
+    [후속 단계] get_signal_detail (peer 의 시그널 세부).
     [주의] 14일 lookback, 15분 봉 기반. lag 는 분 단위.
     [출력 스키마] full_data: market_id, focus_symbol(str?), as_lead[{follow,lag_min,corr,n}],
                   as_follow[{lead,lag_min,corr,n}], total_links."""
@@ -274,8 +333,19 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
             allowed_values=["crypto", "kr_stock", "us_stock"],
         )
 
+    # [2026-10-18 첫접촉 #5] 최신 배치만 + batch_at 노출. writer 는 매 실행 상위 종목을 다시 계산해 upsert 만 하므로
+    #   (삭제 없음) 이전 배치 행은 '이번 실행에서 기준 미달' 이다 — 엔티티 어댑터(sources.peer_links)와 같은 경계.
     pg = _open_pg()
     try:
+        head = pg.execute(
+            "SELECT max(computed_at) AS b FROM symbol_peer_links WHERE market = ?", (market_id,),
+        ).fetchall()
+        batch_at = head[0]["b"] if head else None
+        # [2026-10-23 ZD7(b)] 실행 원장이 있으면 '현재 배치' = 최신 실행이 쓴 링크(통과 0건이면 빈 목록)
+        from oneqaz_trading_mcp.peer_link_meta import LATEST_RUN_SQL, batch_cutoff
+        _run_rows = pg.execute(LATEST_RUN_SQL, (market_id,)).fetchall()
+        peer_run = dict(_run_rows[0]) if _run_rows else None
+        cut = batch_cutoff(peer_run, batch_at)
         if symbol:
             sym = symbol.upper()
             lead_rows = pg.execute(
@@ -283,18 +353,20 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
                 SELECT symbol_follow, lag_minutes, correlation, sample_size
                 FROM symbol_peer_links
                 WHERE market = ? AND symbol_lead = ?
+                  AND computed_at >= ? AND correlation <> 'NaN'::float8
                 ORDER BY ABS(correlation) DESC LIMIT ?
                 """,
-                (market_id, sym, top_k),
+                (market_id, sym, cut, top_k),
             ).fetchall()
             follow_rows = pg.execute(
                 """
                 SELECT symbol_lead, lag_minutes, correlation, sample_size
                 FROM symbol_peer_links
                 WHERE market = ? AND symbol_follow = ?
+                  AND computed_at >= ? AND correlation <> 'NaN'::float8
                 ORDER BY ABS(correlation) DESC LIMIT ?
                 """,
-                (market_id, sym, top_k),
+                (market_id, sym, cut, top_k),
             ).fetchall()
             as_lead = [{
                 "follow": r["symbol_follow"],
@@ -313,10 +385,10 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
                 """
                 SELECT symbol_lead, symbol_follow, lag_minutes, correlation, sample_size
                 FROM symbol_peer_links
-                WHERE market = ?
+                WHERE market = ? AND computed_at >= ? AND correlation <> 'NaN'::float8
                 ORDER BY ABS(correlation) DESC LIMIT ?
                 """,
-                (market_id, top_k),
+                (market_id, cut, top_k),
             ).fetchall()
             # symbol 미지정 시 lead 관점으로만 표시
             as_lead = [{
@@ -329,17 +401,19 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
             as_follow = []
 
         total_row = pg.execute(
-            "SELECT COUNT(*) AS c FROM symbol_peer_links WHERE market = ?",
-            (market_id,),
+            "SELECT COUNT(*) AS c, COUNT(*) FILTER (WHERE computed_at >= ?) AS cur "
+            "FROM symbol_peer_links WHERE market = ?",
+            (cut, market_id),
         ).fetchall()
-        total = int(total_row[0]["c"] or 0) if total_row else 0
+        total = int(total_row[0]["cur"] or 0) if total_row else 0
+        older_rows = (int(total_row[0]["c"] or 0) - total) if total_row else 0
     finally:
         try:
             pg.close()
         except Exception:
             pass
 
-    summary_bits = [f"{market_id} peer links: {total}"]
+    summary_bits = [f"{market_id} peer links (latest batch): {total}"]
     if symbol:
         summary_bits.append(f"focus={symbol} lead_count={len(as_lead)} follow_count={len(as_follow)}")
     elif as_lead:
@@ -350,6 +424,20 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
 
     _summary = " / ".join(summary_bits)
     _human = (f"{market_id} {symbol or ''} peer 관계 ({len(as_lead)+len(as_follow)}개)").strip()
+    # [2026-10-23 카나리 Z-06 · ZD7(a)] 후보 정의·구조적 제외·배치 신선도
+    from oneqaz_trading_mcp.peer_link_meta import basis as _peer_basis, no_links_gap as _peer_none, stale_gap as _peer_stale
+    _gaps = []
+    if symbol and not as_lead and not as_follow:
+        _gaps.append({
+            "section": "peer_links", "reason": "below_threshold_latest_batch",
+            "detail": (f"No link for {symbol} in the latest writer batch ({batch_at.isoformat() if hasattr(batch_at, 'isoformat') else batch_at}). "
+                       "The writer keeps pairs with |r| >= 0.30 and n >= 100 on 15m returns over 14 days, and only "
+                       "considers the top-30 symbols by volume — links near the threshold appear and disappear "
+                       "between batches; symbols outside the top 30 never get links."),
+        })
+    for _g in (_peer_stale(batch_at, run=peer_run), _peer_none(peer_run)):
+        if _g:
+            _gaps.append(_g)
     return wrap_tool_response(
         {
             "market_id": market_id,
@@ -357,6 +445,19 @@ async def get_symbol_peer_links(market_id: str = "us_stock",
             "as_lead": as_lead,
             "as_follow": as_follow,
             "total_links": total,
+            "batch_at": (peer_run or {}).get("finished_at", batch_at).isoformat()
+            if hasattr((peer_run or {}).get("finished_at", batch_at), "isoformat")
+            else (peer_run or {}).get("finished_at", batch_at),
+            "older_batch_rows_excluded": older_rows,
+            # [2026-10-20 카나리 K13] 빈 결과는 "관계 없음" 으로 읽힌다 — 사유를 적는다(10-15 의 NVDA 링크는
+            #   05-06 묵은 배치 행이었고 10-18 최신 배치 필터가 정상 제외 — 회귀 아님).
+            **({"gaps": _gaps} if _gaps else {}),
+            "peer_link_basis": _peer_basis(market_id, batch_at, peer_run),
+            "basis": (
+                "Lagged Pearson correlation of intraday returns between symbols in the same market, latest writer "
+                "run only (peer_link_basis.batch_rule); rows from older runs did not pass the writer's threshold in "
+                "its latest run and are not served. A lead-lag correlation is a timing observation, not a forecast."
+            ),
         },
         "trust_layer",
         lambda _d: _summary,
@@ -372,7 +473,7 @@ async def get_feature_governance_status() -> Dict[str, Any]:
     """[역할] 피처 거버넌스 현황 (OBSERVATION → CONDITIONAL → ACTIVE 분포 + 최근 승격).
     [호출 시점] 신뢰도 평가 / 어떤 피처가 활성인지 확인 시.
     [선행 조건] 없음.
-    [후속 추천] get_feature_governance_state (기존 도구, 상세 lifecycle).
+    [후속 단계] get_feature_governance_state (기존 도구, 상세 lifecycle).
     [주의] 1시간마다 자동 promoter 가 갱신. 단 frozen_feature_types 의 피처(2026-10-14 레거시 동결)는
            갱신되지 않는다 — by_status 에 포함돼 있으나 현재 값으로 읽지 말 것.
     [출력 스키마] full_data: by_status, recent_transitions[{feature_id, old, new, evaluated_at}],
@@ -460,8 +561,9 @@ async def get_feature_governance_status() -> Dict[str, Any]:
 def register_layer_correlation_tools(mcp, cache=None):
     """Stage 2 산출물 노출 (sector / macro / peer / governance status)."""
 
-    @mcp.tool(title='Sector Correlations', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_sector_correlations_tool(
+    # [2026-11-02 노출 표면 P2] 공개 이름은 접미사 없는 이름이다. `_tool` 이름은 숨김 별칭(같은 본문·같은 결과).
+    @mcp.tool(name='get_sector_correlations', title='Sector Correlations', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def sector_correlations_tool(
         market_id: Annotated[str, Field(
             description='coin / kr_stock / us_stock. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
         )] = 'us_stock',
@@ -470,21 +572,31 @@ def register_layer_correlation_tools(mcp, cache=None):
         )] = 20,
     ) -> SectorCorrelationsEnvelope:
         """
-        Purpose: Intra-market ETF / group correlation matrix and auto-cluster output.
-            Quantifies structural co-movement (e.g. ARKK <-> QQQ) for diversification
-            and sector-avoidance reasoning.
+        Call this to check which sectors / ETF groups inside one market move together — the intra-market
+            correlation matrix and auto-clusters (e.g. ARKK <-> QQQ) for concentration and diversification questions.
         Triggers (casual questions too): "which sectors move together?", "어떤 섹터끼리 같이 움직여?",
             "am I too concentrated?", "ETF 상관관계 보여줘", "is tech basically one trade right now?".
         When to call: portfolio diversification or sector concentration audits.
         Prerequisites: none.
-        Next steps: get_symbol_peer_links_tool for per-symbol lead-lag inside a sector.
+        Next steps: get_symbol_peer_links for per-symbol lead-lag inside a sector.
         Caveats: refreshed every 6 hours; 60-day lookback.
-
         """
         return await get_sector_correlations(market_id=market_id, top_k=top_k)
 
-    @mcp.tool(title='Macro Causality Graph', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_macro_causality_graph_tool(
+    @mcp.tool(title='Sector Correlations (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_sector_correlations_tool(
+        market_id: Annotated[str, Field(
+            description='coin / kr_stock / us_stock. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = 'us_stock',
+        top_k: Annotated[int, Field(
+            description='Number of top pairs to return'
+        )] = 20,
+    ) -> SectorCorrelationsEnvelope:
+        """Deprecated alias — use get_sector_correlations."""
+        return await get_sector_correlations(market_id=market_id, top_k=top_k)
+
+    @mcp.tool(name='get_macro_causality_graph', title='Macro Causality Graph', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def macro_causality_graph_tool(
         min_abs_corr: Annotated[float, Field(
             description='Minimum |corr| (default 0.15)'
         )] = 0.15,
@@ -493,23 +605,33 @@ def register_layer_correlation_tools(mcp, cache=None):
         )] = 0.05,
     ) -> MacroCausalityGraphEnvelope:
         """
-        Purpose: Lag-aware causal graph between macro categories
-            (bonds / vix / forex / credit / inflation / liquidity / commodities).
-            Returns only statistically significant lead-lag pairs
-            (e.g. forex -> vix 7d rho=-0.41).
+        Call this to see which macro categories lead which (bonds / vix / forex / credit / inflation / liquidity /
+            commodities) — only statistically significant lead-lag pairs (e.g. forex -> vix 7d rho=-0.41).
         Triggers (casual questions too): "what happens to VIX when bonds move?", "금리 오르면 뭐가 움직여?",
             "which macro leads which?", "거시 지표끼리 인과관계 있어?", "does the dollar lead volatility?".
         When to call: assess pre-emptive cross-category impact after a macro event.
         Prerequisites: none.
         Next steps: get_macro_influence_map for category -> market impact.
         Caveats: Pearson-based; requires >= 30 samples; p < 0.05 filter.
-
         """
         return await get_macro_causality_graph(min_abs_corr=min_abs_corr,
                                                 max_p_value=max_p_value)
 
-    @mcp.tool(title='Symbol Peer Links', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_symbol_peer_links_tool(
+    @mcp.tool(title='Macro Causality Graph (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_macro_causality_graph_tool(
+        min_abs_corr: Annotated[float, Field(
+            description='Minimum |corr| (default 0.15)'
+        )] = 0.15,
+        max_p_value: Annotated[float, Field(
+            description='Maximum p-value (default 0.05)'
+        )] = 0.05,
+    ) -> MacroCausalityGraphEnvelope:
+        """Deprecated alias — use get_macro_causality_graph."""
+        return await get_macro_causality_graph(min_abs_corr=min_abs_corr,
+                                                max_p_value=max_p_value)
+
+    @mcp.tool(name='get_symbol_peer_links', title='Symbol Peer Links', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def symbol_peer_links_tool(
         market_id: Annotated[str, Field(
             description='coin / kr_stock / us_stock. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
         )] = 'us_stock',
@@ -521,30 +643,34 @@ def register_layer_correlation_tools(mcp, cache=None):
         )] = 20,
     ) -> SymbolPeerLinksEnvelope:
         """
-        Purpose: Symbol-level lead-lag links (e.g. META -> AMZN, lag=15m, rho=+0.53).
-            When `symbol` is set, only peers that lead or follow that symbol are returned.
+        Call this to find symbols that tend to move before or after a given symbol — symbol-level lead-lag links
+            (e.g. META -> AMZN, lag=15m, rho=+0.53); with `symbol` set, only that symbol's leaders and followers.
         Triggers (casual questions too): "what moves before NVDA?", "이 종목보다 먼저 움직이는 종목 있어?",
             "which stocks follow AAPL?", "선행 종목 알려줘", "any early-warning peers for this ticker?".
         When to call: incorporate peer leading signals into single-symbol reasoning.
         Prerequisites: none.
-        Next steps: get_signal_detail for the peer's signal context.
+        Next steps: explain_decision for the peer's signal context.
         Caveats: 14-day lookback, 15-minute bars.
-
         """
         return await get_symbol_peer_links(market_id=market_id, symbol=symbol, top_k=top_k)
 
-    @mcp.tool(title='Feature Governance Status', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_feature_governance_status_tool() -> FeatureGovernanceStatusEnvelope:
-        """
-        Purpose: Feature governance snapshot — OBSERVATION / CONDITIONAL / ACTIVE / DEPRECATED
-            distribution + last 7-day transitions. Surfaces which features survived statistical
-            validation and which were deprecated.
-        Triggers (casual questions too): "which features are actually used?", "어떤 피처가 살아있어?",
-            "any features promoted recently?", "피처 검증 현황 어때?", "did anything get deprecated?".
-        When to call: trust evaluation, "which features are live right now?".
-        Prerequisites: none.
-        Next steps: get_feature_governance_state for full per-feature lifecycle detail.
-        Caveats: promoter cycle runs hourly.
+    @mcp.tool(title='Symbol Peer Links (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_symbol_peer_links_tool(
+        market_id: Annotated[str, Field(
+            description='coin / kr_stock / us_stock. Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )] = 'us_stock',
+        symbol: Annotated[Optional[str], Field(
+            description='Optional. When set, peers are anchored to this symbol.'
+        )] = None,
+        top_k: Annotated[int, Field(
+            description='Number of top links to return'
+        )] = 20,
+    ) -> SymbolPeerLinksEnvelope:
+        """Deprecated alias — use get_symbol_peer_links."""
+        return await get_symbol_peer_links(market_id=market_id, symbol=symbol, top_k=top_k)
 
-        """
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 본문 = get_feature_governance(view="status") 와 같은 호출(trust_layer).
+    @mcp.tool(title='Feature Governance Status (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_feature_governance_status_tool() -> FeatureGovernanceStatusEnvelope:
+        """Deprecated alias — use get_feature_governance(view="status")."""
         return await get_feature_governance_status()

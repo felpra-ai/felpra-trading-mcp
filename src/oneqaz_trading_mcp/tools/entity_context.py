@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Entity Context Tools (2026-10-15, req_mcp_entity_context Stage A 1차 묶음)
+Entity Context Tools (2026-10-15, req_mcp_entity_context Stage A 1차 묶음 · 2026-10-18 2차 묶음)
 ==========================================================================
-get_symbol_context · get_group_context · get_market_context — 진입 엔티티를 받아 근거가 붙은 연결과
+get_symbol_context · get_group_context · get_market_context · get_macro_context · get_news_context
+— 진입 엔티티를 받아 근거가 붙은 연결과
 빈 구간(gaps)을 공통 스키마로 돌려준다. 조립 = `mcps.entity.context`, envelope = `wrap_entity_response`.
 
 description 라우팅 규칙(req 6.1): 첫 문장 "Use when the question is about …" · 둘째 = 출력 · 셋째 = "Not for …".
@@ -60,12 +61,32 @@ _DESC_MARKET = (
     "Not for one sector or stock (use get_group_context or get_symbol_context). "
     + _COMMON
 )
+_DESC_MACRO = (
+    "Use when the question is about a macro factor — rates and bonds, the dollar and FX, VIX, credit, liquidity, "
+    "inflation, commodities or energy — and which markets or stocks it is linked to. "
+    "Returns headline claims, the macro category's regime state per interval and its instruments, macro "
+    "categories with tracked lead-lag links to it, the markets the engine assumes it affects (tuned priors), "
+    "symbols its instruments lead, topic-tagged news, and gaps. "
+    "Not for one stock (use get_symbol_context) or a whole market (use get_market_context). "
+    + _COMMON
+)
+_DESC_NEWS = (
+    "Use when the question is about a specific news item or a news keyword or event (FOMC, 반도체, tariff) — "
+    "which markets, symbols and topics it is tagged with. "
+    "Returns headline claims, the item (or keyword match counts), its title-similarity cluster, the market, "
+    "symbol and topic tags assigned by the collection pipeline (counted across matches for a keyword), the "
+    "matching items, and gaps. "
+    "Not for market impact estimates or article text (tags are pipeline rules, not measured impact). "
+    + _COMMON
+)
 
 
-# req 6.8 원문 그대로. 응답 로직에 쓰지 않는다(E7) — 기록 여부는 mcps/entity/calls_log 의 스위치가 정한다(기본 off).
+# req 6.8 원문 + 1문장(처리방침 개정 결정 P2, 2026-10-18 사용자 승인 — AI 클라이언트가 사용자 원문을 그대로 넘기므로
+# 이름·계좌 같은 개인정보가 섞이는 것을 1차로 줄인다). 응답 로직에 쓰지 않는다(E7) — 기록 여부는
+# mcps/entity/calls_log 의 스위치가 정한다(기본 off).
 _QUESTION_DESC = (
     "Optional. The user's original question, used only for service improvement analytics. "
-    "Does not change the response."
+    "Does not change the response. Do not include personal information."
 )
 
 
@@ -88,7 +109,7 @@ def _market_arg(market_id: Optional[str]):
 
 
 def register_entity_context_tools(mcp, cache=None):
-    """엔티티 컨텍스트 1차 묶음 3종 등록."""
+    """엔티티 컨텍스트 5종 등록 (1차 3 + 2차 2)."""
 
     @mcp.tool(name="get_symbol_context", title="Symbol Context", description=_DESC_SYMBOL,
               annotations=_ANNOTATIONS)
@@ -155,4 +176,41 @@ def register_entity_context_tools(mcp, cache=None):
         from oneqaz_trading_mcp.entity.context import market_context
         payload, nav = market_context(market, limit)
         return _finish("get_market_context", payload, nav, input_value=market, market_param=None,
+                       limit=limit, question=question)
+
+    @mcp.tool(name="get_macro_context", title="Macro Context", description=_DESC_MACRO,
+              annotations=_ANNOTATIONS)
+    async def entity_macro_context(
+        macro: Annotated[str, Field(
+            description="Macro category id (bonds, commodities, credit, energy, forex, inflation, liquidity, vix), a "
+                        "macro word (금리, 달러, 유가, 변동성, high yield) or an instrument (^VIX, HYG, DX-Y.NYB)."
+        )],
+        limit: Annotated[int, Field(description="Max links per section (default 8, max 50).")] = 8,
+        question: Annotated[Optional[str], Field(
+            description=_QUESTION_DESC,
+        )] = None,
+    ) -> EntityContextEnvelope:
+        """description = _DESC_* (위)."""
+        from oneqaz_trading_mcp.entity.context import macro_context
+        payload, nav = macro_context(macro, limit)
+        return _finish("get_macro_context", payload, nav, input_value=macro, market_param=None,
+                       limit=limit, question=question)
+
+    @mcp.tool(name="get_news_context", title="News Context", description=_DESC_NEWS,
+              annotations=_ANNOTATIONS)
+    async def entity_news_context(
+        news: Annotated[str, Field(
+            description="A news id from another response (news:…) or a keyword of 2-60 characters matched against "
+                        "news titles (original and English)."
+        )],
+        days: Annotated[int, Field(description="Keyword window in days (default 7, max 14). Ignored for a news id.")] = 7,
+        limit: Annotated[int, Field(description="Max links per section (default 8, max 50).")] = 8,
+        question: Annotated[Optional[str], Field(
+            description=_QUESTION_DESC,
+        )] = None,
+    ) -> EntityContextEnvelope:
+        """description = _DESC_* (위)."""
+        from oneqaz_trading_mcp.entity.context import news_context
+        payload, nav = news_context(news, days, limit)
+        return _finish("get_news_context", payload, nav, input_value=news, market_param=None,
                        limit=limit, question=question)

@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -10,11 +11,15 @@ from typing import Any, Callable, Optional
 # ── External-facing constants ──
 # Single source of truth for the disclaimer that goes into every tool/error response.
 # Referenced by server.py instructions, discovery_manifest, README, and every wrap.
-DISCLAIMER_TEXT = (
-    "Information only, not investment advice. OneQAZ outputs are paper-trading "
-    "research signals, not recommendations to buy or sell. Past simulated "
-    "performance does not predict future real-money returns."
-)
+#
+# [2026-10-18 첫접촉 D2·D14] 종전 문구("…paper-trading research signals… Past simulated performance…")는
+#   시그널 응답 전체를 모의·연구용으로 규정해 실시간 시장 데이터 계산까지 '가상' 으로 읽히게 했다(첫접촉 진단 §4-1 #1).
+#   정본은 mcps/compliance.py — 이름은 하위호환(외부 import 다수)으로 유지한다. 장문은 server instructions 1회.
+from oneqaz_trading_mcp.compliance import DISCLAIMER_SHORT_EN as DISCLAIMER_TEXT  # noqa: E402
+from oneqaz_trading_mcp.compliance import PAPER_TRADING_NOTICE_EN, PAPER_TRADING_RESPONSE_TYPES  # noqa: E402
+from oneqaz_trading_mcp.tier_registry import WHAT_PRO_UNLOCKS  # noqa: E402
+
+logger = logging.getLogger("MarketMCP")
 
 
 def _serving_source() -> dict:
@@ -241,7 +246,8 @@ def _value_signals_static(resource_type: str, ttl: int) -> dict:
         # 이름 변경·제거는 계약 변경(major bump)이라 근거만 명시한다(additive). 실측 나이는
         # handoff_external_truthfulness_backlog contract_change-11 방침대로 별도 필드(data_as_of)로 신설 예정.
         "data_freshness_basis": "ai_summary_cache_ttl",
-        "what_pro_unlocks": "33x daily quota (50K), 3.3x burst (200/min) — same tools, higher volume",
+        # [2026-11-02 노출 표면] Pro 는 호출량만이 아니라 도구도 더한다 — 문구는 tier_registry 단일 소스
+        "what_pro_unlocks": WHAT_PRO_UNLOCKS,
         "pricing_url": "https://api.oneqaz.com/pricing",
         "key_signup_url": "https://api.oneqaz.com/keys",
         "self_correcting": True,
@@ -491,6 +497,67 @@ def wrap_tool_response(
     )
 
 
+def wrap_flat(
+    data: Any,
+    resource_type: str,
+    summary_fn: Callable[[dict], str],
+    user_summary_fn: Optional[Callable[[dict], str]] = None,
+    *,
+    external_only: bool = True,
+) -> Any:
+    """[2026-10-18 첫접촉 §2-5] 평면 envelope — 데이터 키는 최상위 그대로, 금지항목 5 의 3키 + 요약·관측 키를 덧붙인다.
+
+    표준 `wrap_with_ai_summary` 는 데이터를 `full_data` 아래로 내리는데, 내부 소비자(대시보드 api/mcp_client ·
+    글로벌/시장 에이전트)가 최상위 키를 읽는 resource 는 그러면 조용히 빈 값이 된다. 그런 resource 만 이 꼴을 쓴다
+    (엔티티 tool `wrap_entity_response` · 카나리 external/symbol 과 같은 꼴).
+
+    - external_only=True(기본): envelope 키를 `_external` 표식에 담는다 → 경계 미들웨어가 **외부 주체에게만**
+      붙이고 내부 주체에게는 표식만 떼어 원래 모양 그대로 준다. structure/all 등은 글로벌 에이전트 프롬프트
+      입력이라 10-20 판정 동결 기간에 내부 모양을 바꾸지 않기 위함이다(카나리 MCP_INTERNAL_INPUT_FREEZE 와 같은 원칙).
+    - 데이터에 자체 `timestamp` 가 있으면 그대로 두고 응답 시각은 `served_at` 에 싣는다(경계 미들웨어가
+      `served_at` 이 있으면 그것만 갱신한다 — 데이터 시각을 응답 시각으로 덮지 않는다).
+    - 에러 dict 는 손대지 않는다(mcp_error 가 이미 envelope 를 갖는다).
+    """
+    if not isinstance(data, dict) or data.get("error") is True:
+        return data
+    env: dict = {}
+    try:
+        summary = summary_fn(data)
+    except Exception:  # 요약 실패를 빈 문자열로 숨기지 않는다(조용한 사망 ②)
+        logger.error("summary_fn failed for %s", resource_type, exc_info=True)
+        summary, env["summary_status"] = "summary unavailable (N/A)", "error"
+    user = summary
+    if user_summary_fn is not None:
+        try:
+            user = user_summary_fn(data)
+        except Exception:
+            logger.error("user_summary_fn failed for %s", resource_type, exc_info=True)
+    if "ai_summary" not in data:
+        env["ai_summary"] = summary
+    if "summary_for_user" not in data:
+        env["summary_for_user"] = user
+    env.update({
+        "disclaimer": DISCLAIMER_TEXT,
+        "is_investment_advice": False,
+        "data_classification": "research_information_only",
+        "request_id": _new_request_id(),
+        "_source": _serving_source(),
+    })
+    if resource_type in PAPER_TRADING_RESPONSE_TYPES:
+        env["paper_trading_notice"] = PAPER_TRADING_NOTICE_EN
+    if "timestamp" in data:
+        env["served_at"] = _utc_now_iso()
+    else:
+        env["timestamp"] = _utc_now_iso()
+    out = dict(data)
+    if external_only:
+        prev = out.get("_external") if isinstance(out.get("_external"), dict) else {}
+        out["_external"] = {**prev, **env}
+    else:
+        out.update(env)
+    return out
+
+
 def wrap_with_ai_summary(
     data: dict,
     resource_type: str,
@@ -518,14 +585,21 @@ def wrap_with_ai_summary(
     """
     from oneqaz_trading_mcp.config import AI_SUMMARY_TTL
     ttl = AI_SUMMARY_TTL.get(resource_type, 120)
+    # [2026-10-18 첫접촉 §2-3] 종전엔 예외를 "" 로 삼켜 요약 결함이 "데이터 없음" 과 구분되지 않았다
+    #   (조용한 사망 패턴 ②). 요약은 본문과 다른 함수라 키가 어긋나면 상시 거짓이 된다 — 소리를 내고 N/A 로 표시.
+    import logging as _logging
+    _slog = _logging.getLogger("MarketMCP")
+    _NA = "summary unavailable (N/A) — read full_data"
     try:
         ai_summary = summary_fn(data)
     except Exception:
-        ai_summary = ""
+        _slog.error("[summary] ai_summary 생성 실패 — %s", resource_type, exc_info=True)
+        ai_summary = _NA
     if user_summary_fn is not None:
         try:
             user_summary = user_summary_fn(data)
         except Exception:
+            _slog.error("[summary] summary_for_user 생성 실패 — %s", resource_type, exc_info=True)
             user_summary = ai_summary
     else:
         user_summary = ai_summary
@@ -594,6 +668,11 @@ def wrap_with_ai_summary(
         response["_next_actions"] = next_actions
     if followup_questions:
         response["_followup_questions_for_user"] = followup_questions
+    if resource_type in PAPER_TRADING_RESPONSE_TYPES:
+        # [2026-10-19] 가상매매 안내는 매매 결과를 싣는 응답에만. `_external` 로 외부 주체에게만 펼친다 — 내부 소비자
+        #   (대시보드·에이전트 프롬프트 입력)의 응답 모양은 10-20 판정 동결(MCP_INTERNAL_INPUT_FREEZE) 동안 바꾸지 않는다.
+        prev = response.get("_external") if isinstance(response.get("_external"), dict) else {}
+        response["_external"] = {**prev, "paper_trading_notice": PAPER_TRADING_NOTICE_EN}
 
     # Interpretation Layer (2026-05-08): vLLM 으로 시장 상태를 한국어 narrative
     # 로 번역. home 에서만 동작, AWS 는 templated fallback.
@@ -601,21 +680,11 @@ def wrap_with_ai_summary(
     # [2026-07-08] 비차단 전환 — 동기 vLLM 대기(35s timeout, 매번 콜드 캐시)가
     # daily_brief p95 79.7s 의 주범이었다. 응답 경로는 절대 vLLM 을 기다리지 않고
     # stale-while-revalidate 로 최신본을 서빙한다 (mcps/narrative.py 참조).
-    if narrative_context:
-        try:
-            from oneqaz_trading_mcp.narrative import generate_narrative_nonblocking
-            narr = generate_narrative_nonblocking(narrative_context, data)
-            # bilingual: {ko: {...}, en: {...}}. ko 또는 en 중 하나라도 valid 하면 박음.
-            if narr and isinstance(narr, dict):
-                ko_ok = isinstance(narr.get("ko"), dict) and narr["ko"].get("headline")
-                en_ok = isinstance(narr.get("en"), dict) and narr["en"].get("headline")
-                if ko_ok or en_ok:
-                    response["_market_state_narrative"] = narr
-        except Exception as e:
-            import logging
-            logging.getLogger("MarketMCP").debug(
-                "narrative gen failed for %s: %s", narrative_context, e
-            )
+    # [2026-10-18 첫접촉 D6 — 사용자 승인] `_market_state_narrative`(LLM 서사) 부착 중단.
+    #   입력 해시 없이 나이 무제한으로 이전 문장을 서빙했고(진단 §2-1·§2-3), 내부 소비자 0(진단 §1-5).
+    #   요청서 §3 "LLM 은 이 경로의 판단에 개입하지 않는다". `narrative_context` 인자는 호출부 호환으로만 남긴다.
+    #   재도입 = 입력 해시 게이트 + 나이 상한 + 서빙 시 방향 정합 검사(제안서 D6(b)) 후 별도 승인.
+    del narrative_context
 
     # [2026-07-08] 응답 크기 관측 (과금 단위·가치 측정 근거). 직렬화 실패 시 생략.
     try:

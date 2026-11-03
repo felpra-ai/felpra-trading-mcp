@@ -60,6 +60,11 @@ PRESERVE = {"__init__.py", "__main__.py", "cli.py", "init_db.py", "self_host_aut
 # 미러 대상 mcps 하위 디렉터리 ("" = mcps/ 최상위). 하위 디렉터리의 __init__.py 는 미러한다.
 MIRROR_DIRS = ("", "tools", "resources", "entity")
 
+# mcps/ 최상위의 런타임 데이터 파일 — 코드가 같은 폴더에서 읽는다(없으면 ERROR 로그 + 기본값으로 동작해
+# 호스팅과 결과가 갈린다: asset_class = 스테이블코인 순위 제외 목록, quality_gate = 정보량 게이트 임계).
+# 0.6.0 부터 미러한다(그 전엔 .py 만 옮겨 두 파일이 빠졌다). 패키지 포함 = pyproject package-data.
+DATA_FILES = ("asset_classes.json", "quality_gate.json")
+
 # 벤더링: (모노레포 상대경로, 패키지 상대경로)
 VENDOR = [
     ("shared/db/compat.py", "shared/db/compat.py"),
@@ -232,6 +237,13 @@ def main() -> int:
                 continue
             f.unlink()
             removed.append(str(f.relative_to(PKG)))
+    for name in DATA_FILES:
+        src = mcps / name
+        if not src.is_file():
+            print(f"ERROR: data file missing: {src}")
+            return 1
+        shutil.copyfile(src, PKG / name)
+        copied += 1
 
     # 2) 벤더링
     for rel_src, rel_dst in VENDOR:

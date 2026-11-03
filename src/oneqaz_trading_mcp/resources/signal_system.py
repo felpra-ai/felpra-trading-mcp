@@ -167,7 +167,10 @@ def _load_signals_summary_pg(market_id: str, schema: str) -> Dict[str, Any]:
                    interval,
                    COUNT(*)                     AS cnt,
                    AVG(COALESCE(signal_score,0)) AS avg_s,
-                   AVG(COALESCE(confidence,0))   AS avg_c
+                   AVG(COALESCE(confidence,0))   AS avg_c,
+                   -- [2026-10-18 첫접촉 D1·CF6] 점수 부호 bias(±0.1, 판정 원장 규칙) 집계 — 같은 스캔에서
+                   SUM(CASE WHEN signal_score >  0.1 THEN 1 ELSE 0 END) AS n_pos,
+                   SUM(CASE WHEN signal_score < -0.1 THEN 1 ELSE 0 END) AS n_neg
             FROM {schema}.signals
             WHERE interval IN ({placeholders})
               AND timestamp > ?
@@ -182,6 +185,7 @@ def _load_signals_summary_pg(market_id: str, schema: str) -> Dict[str, Any]:
         conf_sum = 0.0
         all_intervals: set = set()
         action_agg: Dict[str, Dict[str, float]] = {}
+        bias_agg = {"positive": 0, "neutral": 0, "negative": 0}
         symbol_set: set = set()
 
         for row in agg_rows:
@@ -201,6 +205,11 @@ def _load_signals_summary_pg(market_id: str, schema: str) -> Dict[str, Any]:
                 action_agg[act] = {"count": 0, "score_sum": 0.0}
             action_agg[act]["count"] += cnt
             action_agg[act]["score_sum"] += avg_s * cnt
+            _pos = int(row[5] or 0) if len(row) > 5 else 0
+            _neg = int(row[6] or 0) if len(row) > 6 else 0
+            bias_agg["positive"] += _pos
+            bias_agg["negative"] += _neg
+            bias_agg["neutral"] += max(cnt - _pos - _neg, 0)
 
         # 2) 종목 수 (DISTINCT) — 별도 쿼리가 GROUP BY 보다 훨씬 싸다.
         sym_cur = conn.execute(
@@ -267,6 +276,8 @@ def _load_signals_summary_pg(market_id: str, schema: str) -> Dict[str, Any]:
                 "avg_score": round(v["score_sum"] / v["count"], 3) if v["count"] else 0,
             } for act, v in action_agg.items()
         }
+        # 외부 주체용 bias 분포(action_distribution 은 내부 주체 전용 — 외부에선 미들웨어가 뗀다)
+        result["bias_distribution"] = dict(bias_agg)
         # [2026-06-15] 40 후보 → anchor 4 고정 + 8 회전 = 12 페이로드. 회전을 페이로드
         # 시점에 적용해 summary·market_agent·캐시가 모두 회전된 종목을 보게 한다(단일
         # 소스). 발화 요약은 이 12 안에서 다시 anchor2+rotate3 로 5종목 노출.
@@ -572,7 +583,7 @@ def _load_signal_feedback(market_id: str) -> Dict[str, Any]:
 
 _ROLE_ORDER = ['regime', 'swing', 'trend', 'timing']
 _ROLE_DESCRIPTIONS = {
-    'timing': '실제 매수·매도 타이밍 최적화',
+    'timing': '최단 인터벌 — 단기 움직임 관측',  # [2026-10-18 첫접촉] 매매 지시형 문구 제거
     'trend': '단기 추세의 지속/반전 신호 확인',
     'swing': '중기 추세와 파동 구조 파악',
     'regime': '시장 방향성 / 장기 레짐 구분',
@@ -612,6 +623,29 @@ def _load_signals_role_summary(market_id: str) -> Dict[str, Any]:
         )
     return _load_signals_role_summary_pg(market_id, schema)
 
+
+
+def _alignment_external(total: float, count: int, missing) -> dict:
+    """[2026-10-23 카나리 Z-04 · ZD5] 외부 avg_alignment — 원천은 값이 없으면 0.5 로 채운다(행 단위·시장 단위 모두).
+    내부(시장 에이전트 프롬프트 `market_agent.py`)는 그대로 두고 외부에는 실제 값만의 평균, 없으면 null + 사유."""
+    from oneqaz_trading_mcp.compliance import INTERPRETATION as _CI
+    out = {"alignment_note": _CI["alignment"]}
+    if missing is None:   # 캐시 경로 — 채운 행 수를 모른다
+        out["avg_alignment"] = round(total / count, 3) if count > 0 else None
+        out["alignment_missing_rows"] = "unknown (cached aggregate)"
+        return _alignment_reason(out)
+    real = count - missing
+    out["avg_alignment"] = round((total - 0.5 * missing) / real, 3) if real > 0 else None
+    out["symbols_with_hierarchy"] = real
+    out["alignment_missing_rows"] = missing
+    return _alignment_reason(out)
+
+
+def _alignment_reason(out: dict) -> dict:
+    # `_external` 의 None 은 외부에서 키 삭제 — 평균이 없으면 키 대신 사유를 싣는다
+    if out.get("avg_alignment") is None:
+        out["avg_alignment_unavailable"] = "no symbol in this window carries a measured alignment_score"
+    return out
 
 def _format_roles_from_cache(cached: Dict[str, Any], market_id: str) -> Dict[str, Any]:
     """사전 집계 roles JSON → MCP 응답 포맷 변환."""
@@ -660,6 +694,7 @@ def _format_roles_from_cache(cached: Dict[str, Any], market_id: str) -> Dict[str
             'avg_alignment': round(alignment_sum / alignment_count, 3) if alignment_count > 0 else 0.5,
             'symbols_with_hierarchy': alignment_count,
             'top_position_keys': dict(top_combos),
+            '_external': _alignment_external(alignment_sum, alignment_count, None),
         },
         '_llm_summary': "\n".join(lines),
     }
@@ -711,6 +746,7 @@ def _format_role_summary(
     alignment_sum: float,
     alignment_count: int,
     position_keys: Dict[str, int],
+    alignment_missing: int = 0,
 ) -> Dict[str, Any]:
     """역할별 집계 → MCP 응답 포맷 (PG 경로/legacy 공용)."""
     roles = {}
@@ -751,6 +787,7 @@ def _format_role_summary(
         'hierarchy_meta': {
             'avg_alignment': round(alignment_sum / alignment_count, 3) if alignment_count > 0 else 0.5,
             'symbols_with_hierarchy': alignment_count,
+            '_external': _alignment_external(alignment_sum, alignment_count, alignment_missing),
             'top_position_keys': dict(top_combos),
         },
         '_llm_summary': "\n".join(lines),
@@ -854,6 +891,7 @@ def _load_signals_role_summary_pg(market_id: str, schema: str) -> Dict[str, Any]
                 for r in _ROLE_ORDER}
     alignment_sum = 0.0
     alignment_count = 0
+    alignment_missing = 0
     position_keys: Dict[str, int] = {}
 
     try:
@@ -871,13 +909,19 @@ def _load_signals_role_summary_pg(market_id: str, schema: str) -> Dict[str, Any]
         intervals = _get_active_intervals(conn, schema, market_id)
 
         # 심볼 유니버스: 활성 인터벌 + combined 브랜치에서 최근 발화 심볼 열거.
-        symbols = _list_active_signal_symbols(
-            conn, schema, list(intervals) + ["combined"],
-        )[:_MAX_SIGNAL_DBS]
+        # [2026-10-26 AUDIT §6-1] 24h 창이 비면 14d 로 재시도 — _get_active_intervals 와 같은 사다리. 종전엔 심볼 열거만
+        #   24h 고정이라 kr 토 15:30 / us 일 05:00 KST 이후 월요일 개장까지 db_not_found(retryable=False) 를 냈다(10-25 실측).
+        symbols: List[str] = []
+        for _win in (_ROLE_IV_WINDOW_SEC, _ROLE_IV_WINDOW_SEC * 14):
+            symbols = _list_active_signal_symbols(
+                conn, schema, list(intervals) + ["combined"], window_sec=_win,
+            )[:_MAX_SIGNAL_DBS]
+            if symbols:
+                break
         if not symbols:
             return mcp_error(
                 MCPErrorCode.DB_NOT_FOUND,
-                f"No recent signals found for market: {market_id}",
+                f"No recent signals found for market: {market_id} (24h·14d 창 모두 비어 있음)",
                 action=MCPErrorAction.CHECK,
                 fallback_note="available_markets: crypto, kr_stock, us_stock",
             )
@@ -951,6 +995,8 @@ def _load_signals_role_summary_pg(market_id: str, schema: str) -> Dict[str, Any]
                 al = float(hctx.get('alignment_score', 0.5))
                 alignment_sum += al
                 alignment_count += 1
+                if hctx.get('alignment_score') is None:   # [2026-10-23 ZD5] 0.5 로 채운 행 — 외부 평균에서 뺀다
+                    alignment_missing += 1
                 pk = hctx.get('position_key', '')
                 if pk:
                     position_keys[pk] = position_keys.get(pk, 0) + 1
@@ -971,7 +1017,8 @@ def _load_signals_role_summary_pg(market_id: str, schema: str) -> Dict[str, Any]
             pass
 
     return _format_role_summary(
-        market_id, role_map, role_agg, alignment_sum, alignment_count, position_keys
+        market_id, role_map, role_agg, alignment_sum, alignment_count, position_keys,
+        alignment_missing=alignment_missing,
     )
 
 
@@ -995,6 +1042,7 @@ def _load_signals_role_summary_legacy(market_id: str, signal_dbs: list = None) -
                 for r in _ROLE_ORDER}
     alignment_sum = 0.0
     alignment_count = 0
+    alignment_missing = 0
     position_keys = {}
 
     def _query_role_single(db_file):
@@ -1041,6 +1089,8 @@ def _load_signals_role_summary_legacy(market_id: str, signal_dbs: list = None) -
                     al = float(hctx.get('alignment_score', 0.5))
                     alignment_sum += al
                     alignment_count += 1
+                    if hctx.get('alignment_score') is None:   # [2026-10-23 ZD5]
+                        alignment_missing += 1
                     pk = hctx.get('position_key', '')
                     if pk:
                         position_keys[pk] = position_keys.get(pk, 0) + 1
@@ -1048,7 +1098,8 @@ def _load_signals_role_summary_legacy(market_id: str, signal_dbs: list = None) -
                     pass
 
     return _format_role_summary(
-        market_id, role_map, role_agg, alignment_sum, alignment_count, position_keys
+        market_id, role_map, role_agg, alignment_sum, alignment_count, position_keys,
+        alignment_missing=alignment_missing,
     )
 
 
@@ -1071,17 +1122,18 @@ def _ai_summary_signals(data: dict) -> str:
     total, win_label = _signal_total_and_label(stats)
     symbols = stats.get("unique_symbols", 0)
     avg_score = stats.get("avg_signal_score", 0)
-    dist = data.get("action_distribution", {})
-    buy = dist.get("BUY", {}).get("count", 0)
-    sell = dist.get("SELL", {}).get("count", 0)
-    hold = dist.get("HOLD", {}).get("count", 0)
+    # [2026-10-18 첫접촉 진단 §2-2] 종전엔 대문자 "BUY" 키를 읽어(PG 경로는 소문자) 매수/매도 0/0/0 이 상시 거짓이었다.
+    #   이제 요약은 점수 부호 bias 분포로 — 엔진 행동 라벨은 쓰지 않는다(D1).
+    dist = data.get("bias_distribution") or {}
     top_sigs = data.get("top_signals", [])
     top_part = ""
     if top_sigs:
         s = top_sigs[0]
-        top_part = f" 상위: {s.get('symbol', '?')}({s.get('action', '?')}, {s.get('signal_score', 0):.1f})"
+        top_part = f" 점수 1위: {s.get('symbol', '?')}({s.get('interval', '?')}, {float(s.get('signal_score') or 0):+.2f})"
     market_id = data.get("market_id", "")
-    return f"{market_id} 시그널: {win_label} {total}건, {symbols}종목. 매수/매도/홀드={buy}/{sell}/{hold}. avg점수={avg_score:.1f}.{top_part}"
+    return (f"{market_id} 시그널: {win_label} {total}건, {symbols}종목. 점수 부호 bias 양/중립/음="
+            f"{dist.get('positive', 0)}/{dist.get('neutral', 0)}/{dist.get('negative', 0)} (±0.1). "
+            f"avg점수={avg_score:+.2f}.{top_part}")
 
 
 def _user_summary_signals(data: dict) -> str:
@@ -1091,12 +1143,37 @@ def _user_summary_signals(data: dict) -> str:
     stats = data.get("stats", {})
     total, win_label = _signal_total_and_label(stats)
     symbols = stats.get("unique_symbols", 0)
-    dist = data.get("action_distribution", {})
-    buy = dist.get("BUY", {}).get("count", 0)
-    sell = dist.get("SELL", {}).get("count", 0)
+    dist = data.get("bias_distribution") or {}
     if total == 0:
         return f"{market_label} 시장의 {win_label} 신규 시그널이 없습니다."
-    return f"{market_label} 시장 {win_label}: {symbols}개 종목에서 매수 신호 {buy}건, 매도 신호 {sell}건이 감지됐습니다."
+    return (f"{market_label} 시장 {win_label}: {symbols}개 종목 시그널 {total}건 중 점수 양(+) {dist.get('positive', 0)}건·"
+            f"음(−) {dist.get('negative', 0)}건(±0.1 기준). 매매 판단이 아닙니다.")
+
+
+def _ai_summary_feedback(data: dict) -> str:
+    """[2026-10-18 첫접촉 D11] signals/feedback envelope 요약 — 본문 키 그대로(시뮬레이션 체결 성과)."""
+    pats = data.get("top_patterns") or []
+    strats = data.get("top_strategies") or []
+    head = ""
+    if pats and isinstance(pats[0], dict):
+        p0 = pats[0]
+        head = (f" 성공률 1위 패턴 {p0.get('pattern', '?')}: {float(p0.get('success_rate') or 0):.1f}% "
+                f"(n={p0.get('total_trades', '?')})")
+    return (f"{data.get('market_id', '')} 시그널 패턴 성과(시뮬레이션 체결 기준) — 패턴 {len(pats)}개 · "
+            f"전략 {len(strats)}개.{head}")
+
+
+def _ai_summary_roles(data: dict) -> str:
+    """[2026-10-18 첫접촉 D11] signals/roles envelope 요약 — 역할별 평균 점수(본문 키 그대로)."""
+    roles = data.get("roles") or {}
+    parts = []
+    for role in _ROLE_ORDER:
+        v = roles.get(role)
+        if isinstance(v, dict) and v.get("avg_score") is not None:
+            parts.append(f"{role}({v.get('interval', '?')}) n={v.get('signal_count', 0)} avg {float(v['avg_score']):+.3f}")
+    if not parts:
+        return f"{data.get('market_id', '')} 역할별 시그널 집계 없음."
+    return f"{data.get('market_id', '')} 역할별 시그널 평균 점수: " + "; ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1138,7 +1215,7 @@ def register_signal_resources(mcp, cache):
 
     @mcp.resource("market://{market_id}/signals/summary")
     async def signals_summary(market_id: str) -> Dict[str, Any]:
-        """[역할] 시장 전체 시그널 집계(24h 시그널 수, 액션 분포, 상위 시그널). [호출 시점] 시장 시그널 동향 파악 시. 개별 종목 전에 먼저 호출. [선행 조건] 없음 (시그널 최상위). [후속 추천] get_signals(market_id, coin), market://{market_id}/signals/roles. [주의] 종목별 DB 병렬 순회(최대 150개). TTL=300초. 응답 15초+. [출력 스키마] ai_summary 래핑. full_data: market_id(str), db_count(int), stats{total_signals_24h,unique_symbols,avg_signal_score,avg_confidence}, action_distribution{action→{count,avg_score}}, top_signals[{symbol,interval,signal_score,confidence,action,rsi,macd,wave_phase,direction,strength,reason}], _llm_summary(str)."""
+        """[역할] 시장 전체 시그널 집계(24h 시그널 수, 액션 분포, 상위 시그널). [호출 시점] 시장 시그널 동향 파악 시. 개별 종목 전에 먼저 호출. [선행 조건] 없음 (시그널 최상위). [후속 단계] get_signals(market_id, coin), market://{market_id}/signals/roles. [주의] 종목별 DB 병렬 순회(최대 150개). TTL=300초. 응답 15초+. [출력 스키마] ai_summary 래핑. full_data: market_id(str), db_count(int), stats{total_signals_24h,unique_symbols,avg_signal_score,avg_confidence}, action_distribution{action→{count,avg_score}}, top_signals[{symbol,interval,signal_score,confidence,action,rsi,macd,wave_phase,direction,strength,reason}], _llm_summary(str)."""
         cache_key = f"signals_summary_{market_id}"
         cached = cache.get(cache_key, ttl=300)
         if cached:
@@ -1154,26 +1231,31 @@ def register_signal_resources(mcp, cache):
 
     @mcp.resource("market://{market_id}/signals/feedback")
     async def signals_feedback(market_id: str) -> Dict[str, Any]:
-        """[역할] 시그널 패턴/전략별 성공률 데이터. [호출 시점] 시그널 패턴 성공률 분석 시. [선행 조건] signals/summary 권장. [후속 추천] analyze_trades. [주의] 최소 10건 이상 거래 패턴만. TTL=300초. [출력 스키마] market_id(str), top_patterns[{pattern,success_rate,avg_profit,total_trades,confidence}], top_strategies[{strategy,market_condition,success_rate,avg_profit,total_trades}]."""
+        """[역할] 시그널 패턴/전략별 성공률 데이터. [호출 시점] 시그널 패턴 성공률 분석 시. [선행 조건] signals/summary 을(를) 먼저 보면 좋다(선택). [후속 단계] get_trade_history. [주의] 최소 10건 이상 거래 패턴만. TTL=300초. [출력 스키마] market_id(str), top_patterns[{pattern,success_rate,avg_profit,total_trades,confidence}], top_strategies[{strategy,market_condition,success_rate,avg_profit,total_trades}]."""
         cache_key = f"signals_feedback_{market_id}"
         cached = cache.get(cache_key, ttl=300)
-        if cached:
-            return to_resource_text(cached)
-        data = await _safe_load(_load_signal_feedback, market_id)
-        if not data.get("_timeout"):
-            cache.set(cache_key, data)
+        if cached is None:
+            cached = await _safe_load(_load_signal_feedback, market_id)
+            if not cached.get("_timeout"):
+                cache.set(cache_key, cached)
+        data = cached
+        # [2026-10-18 첫접촉 D11] envelope 부재 해소(금지항목 5) — 원본 캐시는 그대로, 응답만 감싼다
+        if not data.get("error"):
+            data = wrap_with_ai_summary(data, "signal_system", _ai_summary_feedback)
         return to_resource_text(data)
 
     @mcp.resource("market://{market_id}/signals/roles")
     async def signals_roles_summary(market_id: str) -> Dict[str, Any]:
-        """[역할] 역할별(timing/trend/swing/regime) 시그널 집계와 계층 정렬도. [호출 시점] 시간프레임간 시그널 일치/불일치 분석 시. [선행 조건] signals/summary 권장. [후속 추천] get_role_analysis(market_id, coin). [주의] hierarchy_context 기반. TTL=300초. [출력 스키마] market_id(str), roles{role→{interval,description,signal_count,avg_score,action_distribution}}, hierarchy_meta{avg_alignment,symbols_with_hierarchy}, _llm_summary(str)."""
+        """[역할] 역할별(timing/trend/swing/regime) 시그널 집계와 계층 정렬도. [호출 시점] 시간프레임간 시그널 일치/불일치 분석 시. [선행 조건] signals/summary 을(를) 먼저 보면 좋다(선택). [후속 단계] explain_decision(market_id, symbol, include=["roles"]). [주의] hierarchy_context 기반. TTL=300초. [출력 스키마] market_id(str), roles{role→{interval,description,signal_count,avg_score,action_distribution}}, hierarchy_meta{avg_alignment,symbols_with_hierarchy}, _llm_summary(str)."""
         cache_key = f"signals_roles_{market_id}"
         cached = cache.get(cache_key, ttl=300)
-        if cached:
-            return to_resource_text(cached)
-        data = await _safe_load(_load_signals_role_summary, market_id)
-        if not data.get("_timeout"):
-            cache.set(cache_key, data)
+        if cached is None:
+            cached = await _safe_load(_load_signals_role_summary, market_id)
+            if not cached.get("_timeout"):
+                cache.set(cache_key, cached)
+        data = cached
+        if not data.get("error"):
+            data = wrap_with_ai_summary(data, "signal_system", _ai_summary_roles)
         return to_resource_text(data)
 
     logger.info("  Signal System Resources registered (per-symbol DB mode, +roles)")

@@ -28,6 +28,8 @@ KPI:
 
 from __future__ import annotations
 
+from oneqaz_trading_mcp.compliance import INTERPRETATION  # [2026-10-28 첫접촉 1-b probe 4] 해석 지침 단일 소스
+
 import asyncio
 import logging
 from typing import Annotated, Any, Dict, List, Optional, TYPE_CHECKING
@@ -66,21 +68,22 @@ def _for_daily_brief(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             sym = top.get("symbol") or top.get("coin")
             market = top.get("market_id") or top.get("market") or "crypto"
             if sym:
+                # [2026-10-18 첫접촉 §2-2·CF4] 내비게이션만 — 평가 수식어 0(부정문 포함).
                 actions.append({
-                    "intent": "deep_dive_top_signal",
+                    "intent": "deep_dive_top_ranked",
                     "tool": "explain_decision",
                     "args": {"market_id": market, "symbol": sym},
-                    "rationale": f"점수 1위 예시 신호 {sym} 의 다층 설명 (강한 신호라는 뜻이 아님 — 판정은 explain_decision 의 basis 참조).",
+                    "rationale": f"점수 순위 1위 예시 {sym} 의 입력·근거: explain_decision.",
                     "priority": "high",
                 })
-    # 손실 비율 높으면 분석 추천
+    # 손실 비율 높으면 분석 안내
     if data.get("losing_count", 0) > data.get("winning_count", 0):
         market = data.get("primary_market", "crypto")
         actions.append({
             "intent": "analyze_yesterday_losses",
             "tool": "analyze_trades",
             "args": {"market_id": market, "days": 1},
-            "rationale": "어제 손실 비율이 수익 비율보다 높음. 패턴 분석 권장.",
+            "rationale": "어제 시뮬레이션 체결은 손실 건수가 수익 건수보다 많았다. 패턴 분석: analyze_trades.",
             "priority": "high",
         })
     # 활성 예측 있으면 자세히
@@ -183,7 +186,7 @@ def _strong_signals_for_market(
             # [2026-10-14] 심볼당 최신 행을 전부 받아(시장당 수백 행 — DISTINCT ON 스캔량은 종전과 같다)
             #   앱단에서 action 분포를 세고, 방향 정합 행을 |score| 내림차순(동률 = confidence)으로 고른다.
             all_rows = conn.execute(
-                "SELECT DISTINCT ON (symbol) symbol, interval, action, signal_score, confidence, current_price, timestamp"
+                "SELECT DISTINCT ON (symbol) symbol, interval, action, signal_score, confidence, current_price, timestamp, regime_label"
                 "  FROM signals WHERE interval = 'combined' AND timestamp >= ? AND timestamp <= ?"
                 "  ORDER BY symbol, timestamp DESC",
                 (min(cycles), max(cycles)),
@@ -194,10 +197,19 @@ def _strong_signals_for_market(
                 for r in all_rows:
                     a = str(r.get("action") or "unknown").lower()
                     counts[a] = counts.get(a, 0) + 1
+                # [2026-10-18 첫접촉 D1·CF6] 외부 주체용 = 점수 부호 bias 집계(판정 원장이 채점하는 ±0.1 규칙).
+                #   by_action(엔진 행동 라벨 — 채점되지 않음)은 내부 주체에게만 남고 외부에선 미들웨어가 뗀다.
+                from oneqaz_trading_mcp.compliance import to_bias
+                bias_counts = {"positive": 0, "neutral": 0, "negative": 0}
+                for r in all_rows:
+                    b = to_bias(r.get("signal_score"))
+                    if b:
+                        bias_counts[b] += 1
                 breadth_out.update({
                     "symbols": len(all_rows),
                     "by_action": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
-                    "basis": "latest combined row per symbol in the latest 2 signal cycles (the engine's current stance)",
+                    "by_bias": bias_counts,
+                    "basis": "latest combined row per symbol in the latest 2 signal cycles",
                 })
             consistent = [
                 r for r in all_rows
@@ -205,6 +217,34 @@ def _strong_signals_for_market(
                 and ((r.get("action") == "buy" and float(r["signal_score"]) > 0)
                      or (r.get("action") == "sell" and float(r["signal_score"]) < 0))
             ]
+            # [2026-10-19 카나리 M-01] 법정화폐 스테이블코인은 순위에서 뺀다(가격 고정 — 방향 점수 의미 제한).
+            #   목록 = mcps/asset_classes.json. breadth(bias 집계)는 시장 전체 사실이라 그대로 둔다.
+            #   daily_brief·search 는 llm_factory(Track A) 입력이 아니라 원천에서 바꾼다.
+            from oneqaz_trading_mcp.asset_class import filter_ranked, is_ranking_excluded
+            n_stable = sum(1 for r in consistent if is_ranking_excluded(market, r.get("symbol")))
+            consistent = filter_ranked(market, consistent)
+            if window_out is not None and n_stable:
+                window_out["excluded_from_ranking"] = {"stablecoin_fiat": n_stable}
+            # [2026-10-19 카나리 M-14 · Q8(b)] 순위 목록은 실력 셀(skill_proven)만 — 점수 자체는 다른 응답에서 그대로
+            #   보인다. 셀 표가 없으면(마이그레이션 전·조회 실패) 게이트를 걸지 않고 그 사실을 창 메타에 남긴다.
+            from oneqaz_trading_mcp.skill_cells import cell_status
+            _skill = {id(r): cell_status(market, "combined", r.get("regime_label")) for r in consistent}
+            if window_out is not None:  # [2026-10-21 S4] 게이트 전 셀 상태 분포 — `{list}_filter.cell_status`
+                _cs: Dict[str, int] = {}
+                for _v in _skill.values():
+                    _st_name = _v.get("status") or "unknown"
+                    _cs[_st_name] = _cs.get(_st_name, 0) + 1
+                window_out["cell_status"] = _cs
+            if any(v.get("status") == "unknown" for v in _skill.values()):
+                if window_out is not None:
+                    window_out["skill_gate"] = "inactive — skill cell table unavailable"
+            else:
+                _n_before = len(consistent)
+                consistent = [r for r in consistent if _skill[id(r)].get("status") == "skill_proven"]
+                if window_out is not None:
+                    window_out["skill_gate"] = "active"
+                    if _n_before - len(consistent):
+                        window_out.setdefault("excluded_from_ranking", {})["skill_not_proven"] = _n_before - len(consistent)
             consistent.sort(key=lambda r: (abs(float(r["signal_score"])), float(r["confidence"])), reverse=True)
             rows = consistent[:top_n]
             from oneqaz_trading_mcp.confidence_calibration import score_bucket_hit_rate
@@ -232,6 +272,7 @@ def _strong_signals_for_market(
                     "currency": "USD" if market == "us_stock" else "KRW",
                     "timestamp": int(r["timestamp"] if isinstance(r, dict) else r[6]),
                 }
+                entry["skill"] = _skill.get(id(r))
                 # [2026-10-05 스틸맨 C3] 신호의 나이 — 휴장 시장의 지난 세션 신호를 구분한다.
                 entry["signal_age_minutes"] = int((time.time() - entry["timestamp"]) // 60)
                 # [2026-10-14] 그 점수 구간의 실측 24h 적중률(매수만 측정 — 매도·측정 없음 = None, 지어내지 않음)
@@ -242,7 +283,7 @@ def _strong_signals_for_market(
                     entry["score_bucket_hit_rate_24h"] = None
                 # [2026-08-18 위생] 보정 불가 시 raw confidence 단독 노출 방지 라벨
                 if _cal is None:
-                    entry["confidence_note"] = "uncalibrated (raw only — 확률로 해석 금지)"
+                    entry["confidence_note"] = "uncalibrated (raw heuristic only — 적중률 척도 아님)"
                 out.append(entry)
             return out
         finally:
@@ -250,6 +291,16 @@ def _strong_signals_for_market(
     except Exception as e:
         logger.warning("daily_brief strong_signals(%s) failed: %s", market, e)
         return []
+
+
+def _skill_cells_meta() -> Dict[str, Any]:
+    from oneqaz_trading_mcp.skill_cells import STATUS_NOTE, distribution
+    try:
+        dist = distribution()
+    except Exception:
+        logger.exception("daily_brief skill cell distribution failed")
+        dist = {}
+    return {"definition": STATUS_NOTE, "distribution_by_market": dist or None}
 
 
 def _yesterday_trade_summary(market: str) -> Dict[str, Any]:
@@ -410,8 +461,9 @@ def _macro_regime_snapshot() -> Dict[str, Any]:
         "total": len(categories),
         "basis": (
             "regime = the engine's global macro regime (risk_on / neutral / risk_off) from the global regime "
-            "analyzer — the same value that feeds the trading engine's macro score. regime_score is a 0.5-1 "
-            "strength, NOT a probability; regime_signed maps it to -1..+1 (risk_off negative) exactly as the "
+            "analyzer — the same value that feeds the paper-trading engine's macro score. regime_score is a "
+            "0.5-1 magnitude of label agreement (not a likelihood); regime_signed maps it to -1..+1 (risk_off "
+            "negative) exactly as the "
             "engine does. It averages stage labels across heterogeneous macro categories, so treat it as a "
             "coarse backdrop. Values are null when the summary is older than 6h (stale=true) or unavailable. "
             "categories[*].sample_count = market_global.candles rows per macro category in the last 7 days "
@@ -497,34 +549,35 @@ def _market_status(market_id: str) -> Dict[str, Any]:
     )
     fresh = last_ep is not None and (now_ep - last_ep) <= _STATUS_FRESH_SEC
 
+    # [2026-10-19 카나리 Q5] 장 상태 = 단일 소스(mcps.session — 휴장 달력 포함). 종전 별도 구현(평일·시간만)은
+    #   공휴일을 pipeline_error 로 냈고 엔티티 tool 은 같은 날 closed 였다.
+    from oneqaz_trading_mcp.session import session_detail
+    sd = session_detail(market_id, now)
     if market_id == "crypto":
         status = "open" if fresh else "pipeline_error"
+    elif sd["session_state"] == "closed":
+        status = "closed"
     else:
-        hour_utc = now.hour + now.minute / 60.0
-        weekday = now.weekday() < 5
-        if market_id == "kr_stock":
-            in_session = weekday and (0.0 <= hour_utc <= 6.5)      # KST 09:00–15:30
-        else:
-            lo, hi = _us_session_utc(now)
-            in_session = weekday and (lo <= hour_utc <= hi)
-        if not in_session:
-            status = "closed"
-        else:
-            status = "open" if fresh else "pipeline_error"
+        status = "open" if fresh else "pipeline_error"
 
     out: Dict[str, Any] = {
         "status": status,
         "last_data_received_at": last_iso,
         "basis": (
-            "session calendar (weekday/hours, no holiday calendar) + candle feed freshness (90min). "
-            "last_data_received_at = when the newest candle row was first received (never in the future); "
-            "it can lag the actual last update by up to one shortest bar (kr/us 5m, coin 15m)."
+            "session calendar (weekday/hours + holiday calendar, see holiday_calendar) + candle feed "
+            "freshness (90min). last_data_received_at = when the newest candle row was first received (never in "
+            "the future); it can lag the actual last update by up to one shortest bar (kr/us 5m, coin 15m)."
         ),
     }
+    # [2026-10-20 카나리 H-01] 세션 상태 어휘를 엔티티 tool 과 맞춘다(crypto = always_open). status 는 데이터 신선도 겸용.
+    out["session_state"] = sd.get("session_state")
+    for k in ("closed_reason", "holiday_calendar", "early_close"):
+        if k in sd:
+            out[k] = sd[k]
     if status == "pipeline_error":
         out["note"] = (
-            "no fresh data during expected session hours — could be a market holiday "
-            "(holiday calendar not modeled) or an ingestion outage"
+            "no fresh data during session hours — an ingestion delay, or an ad-hoc closure the holiday "
+            "calendar does not model"
         )
     return out
 
@@ -532,6 +585,57 @@ def _market_status(market_id: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 메인 함수
 # ---------------------------------------------------------------------------
+
+def _build_list_filters(signal_windows: Dict[str, Any], now_ts: Optional[float] = None) -> Dict[str, Any]:
+    """[2026-10-23 ZD6] strong_signals·last_session_signals 의 `_filters` 표식 — 목록·시장별 게이트 이전 집계."""
+    _filters: Dict[str, Any] = {}
+    from datetime import datetime, timezone
+    _now_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+
+    def _market_basis(w: Dict[str, Any]) -> str:
+        cyc = (w or {}).get("cycles_utc") or []
+        if not cyc:
+            return "no_signals"
+        try:
+            age_min = (_now_ts - datetime.fromisoformat(str(cyc[0])).timestamp()) / 60
+        except ValueError:
+            return "unknown"
+        return "last_session" if age_min > _LIVE_SIGNAL_MAX_AGE_MIN else "live"
+
+    _basis_by_market = {m: _market_basis(w) for m, w in signal_windows.items()}
+    _gate_active = any((w or {}).get("skill_gate") == "active" for w in signal_windows.values())
+
+    def _ex(w: Dict[str, Any], k: str) -> int:
+        return int(((w or {}).get("excluded_from_ranking") or {}).get(k) or 0)
+
+    for _list_key, _want in (("strong_signals", "live"), ("last_session_signals", "last_session")):
+        _mk = [m for m, b in _basis_by_market.items() if b == _want]
+        _pre = {m: _ex(signal_windows[m], "stablecoin_fiat")
+                + sum(int(v) for v in ((signal_windows[m] or {}).get("cell_status") or {}).values()) for m in _mk}
+        _cs: Dict[str, int] = {}
+        for m in _mk:
+            for _k, _v in ((signal_windows[m] or {}).get("cell_status") or {}).items():
+                _cs[_k] = _cs.get(_k, 0) + int(_v)
+        _specs: List[Dict[str, Any]] = []
+        _n_stable = sum(_ex(signal_windows[m], "stablecoin_fiat") for m in _mk)
+        if _n_stable:
+            _specs.append({"by": "stablecoin_fiat", "removed": _n_stable})
+        if _gate_active:
+            from oneqaz_trading_mcp.list_filters import SEE_INSTEAD_SKILL
+            _specs.append({"by": "skill_gate", "removed": sum(_ex(signal_windows[m], "skill_not_proven") for m in _mk),
+                           "cell_status": _cs, "see_instead": SEE_INSTEAD_SKILL,
+                           "note": "Rankings list only skill_proven cells."})
+        # 게이트 이전 집계는 마지막 spec — 기존 `by` 순서(stablecoin_fiat+skill_gate)를 바꾸지 않는다
+        _specs.append({
+            "by": "session_split", "removed": 0,
+            "pre_gate_count_by_market": _pre,
+            "pre_gate_session_basis": dict(_basis_by_market),
+            "session_split_rule": (f"a market's signals go to top_ranked_signals when its latest cycle is at most "
+                                   f"{_LIVE_SIGNAL_MAX_AGE_MIN} min old (live), otherwise to last_session_signals"),
+        })
+        _filters[_list_key] = _specs
+    return _filters
+
 
 def _get_daily_brief(market: str = "all") -> Dict[str, Any]:
     """모든 데이터 결합."""
@@ -601,24 +705,31 @@ def _get_daily_brief(market: str = "all") -> Dict[str, Any]:
 
     # 종합 narrative
     if total_trades == 0:
-        narrative = f"24시간 동안 {market} 거래 데이터 없음. 활성 예측 {active_n}건 record 중."
+        narrative = f"지난 24시간 {market} 시뮬레이션 체결 0건. 활성 예측 {active_n}건 record 중."
     else:
         wr = (total_winning / total_trades * 100) if total_trades > 0 else 0
-        # [2026-10-07 TRUST-001] '강한 신호' 표기 정정 — 강도 임계가 없다.
-        # [2026-10-14] 순서 기준 |score| + 실측 우위 없음을 문장에 직접 적는다.
+        # [2026-10-07 TRUST-001] 강도 임계가 없다. [2026-10-14] 순서 기준 |score| + 실측 우위 없음.
+        # [2026-10-18 첫접촉 §2-2·§4·CF4] 평가 수식어는 부정문에도 쓰지 않는다(요약만 읽는 LLM 이 부정을 떼고
+        #   주장만 집어간다 — trust_layer 선례). 체결 계층은 "실시간 시장 데이터 기반 forward test(체결은 시뮬레이션)".
+        _gate_active = any((w or {}).get("skill_gate") == "active" for w in signal_windows.values())
         narrative = (
-            f"지난 24시간 {market} 시장: {total_trades}건 paper trade "
+            f"지난 24시간 {market} 시뮬레이션 체결(실시간 시장 데이터 기반 forward test) {total_trades}건 "
             f"(수익 {total_winning}/손실 {total_losing}, 승률 {wr:.0f}%). "
-            f"점수 상위 예시 신호 {len(strong_signals)}건(시장별 |점수| 순 — 강한 신호라는 뜻이 아님. 신호마다 그 점수 "
-            f"구간의 실측 24h 적중률 score_bucket_hit_rate_24h 를 시장 평균과 비교할 것). "
-            f"활성 예측 {active_n}건 record 중."
+            + (f"시장별 |점수| 순위 예시 {len(strong_signals)}건 — 실력 셀(skill_proven)만 싣는다. 순위는 적중 신뢰도가 "
+               f"아니며, 신호마다 skill 블록과 score_bucket_hit_rate_24h 를 함께 볼 것. "
+               if strong_signals or last_session_signals or not _gate_active else
+               "점수 순위는 싣지 않는다 — 최근 30일 기준선(실제 방향의 다수 클래스) 대비 우위가 확인된 실력 셀이 없다"
+               "(meta.skill_cells 참조). 점수는 get_signals·get_symbol_context 에서 실력 상태와 함께 볼 수 있다. ")
+            + f"활성 예측 {active_n}건 record 중."
         )
     stance = []
     for m, br in market_breadth.items():
-        ba = br.get("by_action") or {}
-        stance.append(f"{m} 매수 {ba.get('buy', 0)}·매도 {ba.get('sell', 0)}·관망 {ba.get('hold', 0)}")
+        bb = br.get("by_bias")
+        if not isinstance(bb, dict):
+            continue  # 집계가 없으면 0 으로 지어내지 않는다
+        stance.append(f"{m} 양 {bb.get('positive', 0)}·중립 {bb.get('neutral', 0)}·음 {bb.get('negative', 0)}")
     if stance:
-        narrative += " 엔진 자세(심볼당 최신 신호): " + " / ".join(stance) + "."
+        narrative += " 점수 부호 bias(심볼당 최신 신호, ±0.1): " + " / ".join(stance) + "."
     if last_session_signals:
         narrative += (
             f" 장이 열려 있지 않은 시장의 지난 세션 신호 {len(last_session_signals)}건은 "
@@ -628,7 +739,15 @@ def _get_daily_brief(market: str = "all") -> Dict[str, Any]:
     if macro.get("regime") and macro.get("regime_signed") is not None:
         narrative += f" 엔진 글로벌 레짐 {macro['regime']}(−1~+1 환산 {macro['regime_signed']:+.2f})."
 
+    # [2026-10-21 카나리 T-01 · S4] 게이트로 줄거나 비워진 두 목록의 사유 표식 — 외부 입구가 `{list}_filter` 로 올린다
+    #   (내부 주체는 표식을 떼고 받는다).
+    # [2026-10-23 카나리 Z-05 · ZD6] 목록·시장별로 — 종전엔 3시장 합계를 두 목록에 똑같이 복사해, 게이트가 목록을 비우면
+    #   장 마감 시장 분리(last_session)가 작동하는지 응답만으로 확인할 수 없었다. 시장별 basis = 최신 사이클 나이 vs
+    #   _LIVE_SIGNAL_MAX_AGE_MIN(신호 단위 분리와 같은 기준), 게이트 이전 후보 수 = 스테이블 제외 + 셀 상태 합.
+    _filters = _build_list_filters(signal_windows)
+
     return {
+        "_filters": _filters,
         "market": market,
         "narrative": narrative,
         "primary_market": primary,
@@ -650,20 +769,21 @@ def _get_daily_brief(market: str = "all") -> Dict[str, Any]:
             # 스키마상 문자열이라 형식은 유지하고, 정확한 창은 windows 에 싣는다.
             "data_window": "strong_signals=latest_2_signal_cycles; yesterday_trades=last_24h",
             # [2026-10-07 TRUST-001] 필드명은 계약이라 유지하되 선별 기준을 명시한다.
+            # [2026-10-18 첫접촉 CF4] 금지 토큰은 부정문에도 쓰지 않는다 — 기준만 서술한다.
             "strong_signals_criteria": (
-                "EXAMPLES, not strong signals: per market, the top-N direction-consistent combined signals "
-                "(buy with score>0, sell with score<0) in the latest 2 cycles, ranked by |signal_score| "
-                "(the engine's own directional conviction); markets are listed in order and never re-ranked "
-                "against each other (score and confidence scales differ by market). There is no strength "
-                "threshold. In most score buckets the measured 24h hit rate is close to the market average "
-                "(meta.signal_edge_evidence); sparse top buckets can differ — check n. A higher score is not by "
-                "itself a more reliable signal. Each "
-                "signal carries score_bucket_hit_rate_24h {bucket, hit_rate, n, market_base_rate} "
-                "(buy signals only; null = not measured). Raw confidence is a heuristic, not a probability. "
-                "Do not call these 'strong'."
+                "Examples ranked by score: per market, the top-N combined signals in the latest 2 cycles whose "
+                "score sign matches the engine label, ordered by |signal_score|; markets are listed in order and "
+                "never re-ranked against each other (score and confidence scales differ by market). There is no "
+                "threshold on score. In most score buckets the measured 24h hit rate is close to the market "
+                "average (meta.signal_edge_evidence); sparse top buckets can differ — check n. A higher score "
+                "is not by itself a more reliable signal. Each signal carries score_bucket_hit_rate_24h "
+                "{bucket, hit_rate, n, market_base_rate} (positive-score calls only; null = not measured). "
+                "Raw confidence is a heuristic score."
             ),
             # [2026-10-14] 점수가 적중을 가르는지 직접 보게 하는 근거 표(score_raw_h24 일별 스냅샷, 30일, 매수만)
             "signal_edge_evidence": signal_edge,
+            # [2026-10-19 카나리 M-14] 실력 셀 — 순위 게이트의 근거(시장별 상태 분포 + 정의)
+            "skill_cells": _skill_cells_meta(),
             # [2026-10-14] 버킷 단순 적중률은 같은 날 시장 효과가 섞인다 — 날짜 클러스터 검정 결과를 함께 적는다.
             "signal_edge_evidence_note": (
                 "Bucket hit rates are raw: signals on the same day share one market move, and high-score "
@@ -688,22 +808,7 @@ def _get_daily_brief(market: str = "all") -> Dict[str, Any]:
                 "market_global.macro_regime_predictions",
                 "market/global_regime/data_storage/global_regime_summary.json (engine global regime)",
             ],
-            "interpretation": (
-                "Single-call market overview. Combines the engine's macro regime (+ macro data coverage) + strong signals + "
-                "yesterday's paper trading outcomes + active predictions on-the-record. "
-                "strong_signals holds only signals younger than "
-                "windows.strong_signals_live_max_age_minutes; older ones (markets that are "
-                "not trading now) are in last_session_signals with signal_age_minutes. "
-                "Signals are examples ranked by |signal_score| within each market (no cross-market re-ranking); "
-                "most score buckets show a measured 24h hit rate close to the market average "
-                "(meta.signal_edge_evidence; sparse top buckets can differ — check n), so do not present them "
-                "as strong. market_breadth = buy/sell/hold counts of the latest signal "
-                "per symbol (the engine's current stance). "
-                "by_market[*].market_status distinguishes closed (session calendar) from "
-                "pipeline_error (no fresh data during expected session hours) — zero "
-                "trades while status=closed is normal, not an outage. "
-                "Use _next_actions and _followup_questions_for_user to deep-dive specific areas."
-            ),
+            "interpretation": INTERPRETATION["get_daily_brief"],
         },
     }
 
@@ -727,14 +832,14 @@ def _user_summary_daily_brief(data: Dict[str, Any]) -> str:
 def register_daily_brief_tool(mcp, cache):
     """get_daily_brief tool 등록."""
 
-    @mcp.tool(title='Daily Market Brief', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Daily Market Brief', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_daily_brief(
         market: Annotated[str, Field(
             description='"all" (default, blends 3 markets), "crypto", "kr_stock", or "us_stock". Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['all', 'crypto', 'kr_stock', 'us_stock']}
         )] = 'all',
     ) -> "DailyBriefEnvelope":  # type: ignore[name-defined]
         """
-        Purpose: Single-call market overview — engine macro regime + example signals + buy/sell/hold breadth +
+        Purpose: Single-call market overview — engine macro regime + score-ranked example signals + score-sign breadth +
             yesterday's paper-trading outcomes + active forecast count + narrative.
             Use this as the first call when answering "how is the market today?".
         Triggers (call this even for casual questions): "how's the market?",
@@ -744,8 +849,8 @@ def register_daily_brief_tool(mcp, cache):
         When to call: morning briefings, "today/yesterday how was the market?" queries,
             and any open-ended question about how a live market is doing right now.
         Prerequisites: none.
-        Next steps: follow `_next_actions` to deep-dive — explain_decision (strong signals),
-            analyze_trades (loss review), get_active_predictions (forecast tracking).
+        Next steps: follow `_next_actions` to deep-dive — explain_decision (top-ranked signals),
+            get_trade_history(outcome="loss") (loss review), get_active_predictions (forecast tracking).
         Caveats: strong_signals are EXAMPLES ranked by |signal_score| per market (up to 2 per market for
             "all", 5 for one market; never re-ranked across markets) — in most score buckets the measured 24h
             hit rate is close to the market average (meta.signal_edge_evidence), so they are not 'strong'; each carries
@@ -760,7 +865,7 @@ def register_daily_brief_tool(mcp, cache):
             macro_regime{regime,regime_score,regime_signed,as_of,stale,unavailable_reason,
                 categories[{category,sample_count}],total,basis},
             strong_signals[{...,score_bucket_hit_rate_24h}], last_session_signals[],
-            market_breadth{market:{symbols,by_action{buy,sell,hold,...}}},
+            market_breadth{market:{symbols,by_bias{positive,neutral,negative}}},
             yesterday_trades{total,winning,losing,by_market},
             active_predictions_count, primary_market, meta }.
 

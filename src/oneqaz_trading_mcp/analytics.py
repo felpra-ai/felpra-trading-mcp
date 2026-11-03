@@ -44,9 +44,9 @@ _INSERT_SQL = (
     " args_summary, client_name, client_version, mcp_session_id, session_seq, response_bytes, traffic_class, "
     " http_status, rpc_error_code, protocol_version, accept_header, client_id, request_bytes, tier, "
     " result_count, result_truncated, total_available, empty_result, envelope_error_code, "
-    " principal_type, oauth_client_id, account_id, ref) "
+    " principal_type, oauth_client_id, account_id, ref, mitigations) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-    "        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 # 상태 행(프로세스당 1행) — admin 경보가 읽는다: 5분 넘게 갱신이 없으면 기록 스레드 정지·PG 장애,
@@ -216,6 +216,7 @@ _TRUST_EVAL_TOOLS = {
     "get_news_leading_indicator_performance",
     "get_news_causality_breakdown",
     "get_feature_governance_state",
+    "get_feature_governance",  # [2026-11-02] 통합 이름
     "get_structure_calibration",
     "get_structure_validation_history",
     "get_active_predictions",
@@ -236,6 +237,8 @@ _DATA_QUERY_TOOLS = {
     "get_symbol_context",
     "get_group_context",
     "get_market_context",
+    "get_macro_context",
+    "get_news_context",
     "get_signals",
     "get_signal_detail",
     "get_role_analysis",
@@ -250,6 +253,7 @@ _DATA_QUERY_TOOLS = {
     "get_losing_trades",
     "get_latest_decisions",
     "get_llm_trading_decisions",
+    "get_decisions",  # [2026-11-02] 통합 이름
     # [2026-07-08] 파이프라인 소비자용 벌크 export
     "get_trade_outcomes_bulk",
 }
@@ -405,6 +409,7 @@ class AnalyticsWriter:
         oauth_client_id: str | None = None,
         account_id: str | None = None,
         ref: str | None = None,
+        mitigations: str | None = None,
     ):
         """기록 1건 INSERT. fire-and-forget 용도.
 
@@ -453,7 +458,7 @@ class AnalyticsWriter:
                 mcp_session_id, session_seq, response_bytes, http_status, rpc_error_code,
                 protocol_version, accept_header, client_id, request_bytes, tier, result_count,
                 result_truncated, total_available, empty_result, envelope_error_code,
-                principal_type, oauth_client_id, account_id, ref=ref,
+                principal_type, oauth_client_id, account_id, ref=ref, mitigations=mitigations,
             )
         except Exception:  # 행 조립 실패 = 코드 결함 — 삼키지 않고 크게 남긴다(요청은 계속)
             logger.error("Analytics log_request 행 조립 실패(코드 결함)", exc_info=True)
@@ -483,7 +488,7 @@ class AnalyticsWriter:
         mcp_session_id, session_seq, response_bytes, http_status, rpc_error_code,
         protocol_version, accept_header, client_id, request_bytes, tier, result_count,
         result_truncated, total_available, empty_result, envelope_error_code,
-        principal_type, oauth_client_id, account_id, ref=None,
+        principal_type, oauth_client_id, account_id, ref=None, mitigations=None,
     ) -> tuple:
         ts_now = int(time.time())               # 요청 시각 — 쓰기 시각이 아니다
         name = (name or "").strip() or "unparsed:empty_name"
@@ -535,6 +540,8 @@ class AnalyticsWriter:
             (oauth_client_id or None) and oauth_client_id[:300],
             (account_id or None) and str(account_id)[:64],
             (ref or None) and str(ref)[:16],
+            # [2026-10-28 KD1-o] 완화 조치 처리 건수(JSON 문자열, mcps/mitigation_log.serialize) — 없으면 NULL
+            (mitigations or None) and str(mitigations)[:500],
         )
 
     # ------------------------------------------------------------------

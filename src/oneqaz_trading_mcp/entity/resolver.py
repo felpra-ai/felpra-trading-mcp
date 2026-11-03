@@ -28,7 +28,7 @@ from oneqaz_trading_mcp.entity import sources as S
 
 logger = logging.getLogger("MarketMCP")
 
-SUPPORTED_ENTITY_TYPES = ("symbol", "group", "market")
+SUPPORTED_ENTITY_TYPES = ("symbol", "group", "market", "macro", "news")
 SUPPORTED_MARKETS = S.MARKETS
 
 _MARKET_WORDS = {
@@ -92,7 +92,9 @@ def not_covered(raw: str, what: str) -> Dict[str, Any]:
         "not_covered", raw, candidates=[],
         note=(f"'{raw}' did not match any {what} that OneQAZ tracks. Supported markets: crypto, kr_stock, "
               "us_stock. Supported entity types: symbol (tickers, KRX 6-digit codes, names), group "
-              "(OneQAZ market-structure groups), market. Korean stocks use 6-digit codes (e.g. 005930)."),
+              "(OneQAZ market-structure groups), market, macro (bonds, commodities, credit, energy, forex, "
+              "inflation, liquidity, vix), news (a news id or a keyword). Korean stocks use 6-digit codes "
+              "(e.g. 005930)."),
     )
 
 
@@ -131,13 +133,40 @@ def resolve_market(raw: Any) -> Dict[str, Any]:
 
 # ─── 종목 ───────────────────────────────────────────────────────────────
 
+_REFDATA_MASTER = {"crypto": "coin_market", "kr": "kr_market", "us": "us_market"}
+
+
+def _refdata_alias_rows(raw: str) -> List[Dict[str, Any]]:
+    """[2026-10-30 crosswalk 단계 F] refdata 별칭(빗썸·KRX 이름 · 확정 매핑 · 중의성 3등급) — symbol_aliases 와 같은 모양으로.
+    alias_type = 'refdata:<ambiguity>' — context_required 단독 일치는 약한 후보로(아래 ③)."""
+    from oneqaz_trading_mcp.shared.refdata.normalize import NORMALIZER_VERSION, normalize
+    key = normalize(raw)
+    if not key:
+        return []
+    rows = S._rows(
+        "refdata",
+        "SELECT a.alias_raw, a.instrument_id, r.market, a.ambiguity FROM refdata.instrument_alias a "
+        "JOIN refdata.instrument_registry r USING (instrument_id) "
+        "WHERE a.active AND a.normalizer_version = ? AND a.alias_normalized = ? AND r.status = 'active' "
+        "AND r.market IN ('crypto', 'kr', 'us') AND (a.valid_to IS NULL OR a.valid_to > now())",
+        (NORMALIZER_VERSION, key),
+    )
+    return [{"alias": r["alias_raw"], "canonical_symbol": r["instrument_id"].split(":", 1)[1],
+             "market_id": _REFDATA_MASTER[r["market"]], "alias_type": f"refdata:{r['ambiguity']}"} for r in rows]
+
+
 def _alias_rows(raw: str) -> List[Dict[str, Any]]:
-    return S._rows(
+    rows = S._rows(
         "external_context",
         "SELECT alias, canonical_symbol, market_id, alias_type FROM external_context.symbol_aliases "
         "WHERE lower(alias) = lower(?) AND market_id = ANY(?)",
         (raw, list(S.MASTER_SIGNAL.values())),
     )
+    try:
+        rows = list(rows) + _refdata_alias_rows(raw)
+    except Exception as e:      # refdata 가 안 읽혀도 종전 별칭 해석은 그대로 — 원인은 ERROR 로 남긴다
+        logger.error("entity.resolver: refdata alias lookup failed (%r): %s", raw, e, exc_info=True)
+    return rows
 
 
 _MASTER_TO_MARKET = {v: k for k, v in S.MASTER_SIGNAL.items()}
@@ -234,11 +263,14 @@ def resolve_symbol(raw: Any, market: Optional[str] = None, *,
     alias_targets = {(_MASTER_TO_MARKET.get(r.get("market_id")), SC.normalize_symbol(r.get("canonical_symbol")))
                      for r in arows}
     alias_targets = {t for t in alias_targets if t[0] and t[1]}
+    # refdata 문맥필요 별칭(일반어·짧은 티커)으로만 맞은 대상은 단독으로 확정하지 않는다(req §3.3.4)
+    firm = {(_MASTER_TO_MARKET.get(r.get("market_id")), SC.normalize_symbol(r.get("canonical_symbol")))
+            for r in arows if r.get("alias_type") != "refdata:context_required"}
     for m, s in alias_targets:
         if not _in_universe(m, s):
             continue
         others = {p for p in prefix_symbols if p != (m, s)}
-        if len(alias_targets) > 1 or others:
+        if len(alias_targets) > 1 or others or (m, s) not in firm:
             _add(weak, m, s, "alias_ambiguous")
         else:
             _add(strong, m, s, "alias")
@@ -353,6 +385,15 @@ def resolve_group(raw: Any, market: Optional[str] = None, *,
         if k not in seen:
             seen.add(k)
             cands.append(c)
+    if len(exact) == 1 and len(cands) > 1:
+        # 그룹 id 정확 일치 1개는 확정 경로다 — 라벨 토큰이 겹치는 그룹(energy ↔ energy_transition)이 더 있어도
+        # 추측이 아니다(2026-10-18 gaps 패널: us 'energy' 가 ambiguous 로 막혔다). 겹친 후보는 note 로 알린다.
+        c = exact[0]
+        others = ", ".join(f"{x['id']} ({x['market']})" for x in cands if x is not c)
+        return _mark_incomplete(
+            _result("resolved", text, entity={"id": c["id"], "type": "group", "market": c["market"]},
+                    matched_by="group_id",
+                    note=f"Exact group id match. Other groups whose label or members also match: {others}."), unread)
     if len(cands) == 1:
         c = cands[0]
         return _mark_incomplete(
@@ -370,3 +411,99 @@ def resolve_group(raw: Any, market: Optional[str] = None, *,
     res = not_covered(text, "group")
     res["available_groups"] = available
     return res
+
+
+# ─── 거시 카테고리 (2026-10-18 2차 묶음) ──────────────────────────────────
+
+# 카테고리 정본 목록 = global_regime_summary.json categories(8종). 아래는 그 id 로 가는 한/영 어휘다.
+# 한 단어가 두 카테고리에 걸치면(예: 'rates') 추측하지 않고 ambiguous 로 돌려준다.
+_MACRO_WORDS: Dict[str, Tuple[str, ...]] = {
+    "bonds": ("bond", "bonds", "treasury", "treasuries", "yield", "yields", "rates", "interest rate",
+              "interest rates", "국채", "채권", "금리", "국고채"),
+    "commodities": ("commodity", "commodities", "gold", "copper", "silver", "원자재", "금값", "구리", "은"),
+    "credit": ("credit", "high yield", "high-yield", "junk", "신용", "하이일드", "회사채", "크레딧"),
+    "energy": ("energy", "oil", "crude", "natural gas", "wti", "brent", "에너지", "유가", "원유", "천연가스"),
+    "forex": ("forex", "fx", "dollar", "usd", "dxy", "currency", "exchange rate", "달러", "환율", "외환", "원달러"),
+    "inflation": ("inflation", "cpi", "tips", "breakeven", "물가", "인플레이션", "인플레"),
+    "liquidity": ("liquidity", "t-bill", "money market", "유동성", "단기자금"),
+    "vix": ("vix", "volatility", "fear index", "변동성", "공포지수"),
+}
+_MACRO_LABEL_KO = {"bonds": "채권·금리", "commodities": "원자재", "credit": "신용", "energy": "에너지",
+                   "forex": "외환·달러", "inflation": "물가", "liquidity": "유동성", "vix": "변동성"}
+
+
+def _call_macro(cat: str) -> str:
+    return f"get_macro_context(macro='{cat}')"
+
+
+def resolve_macro(raw: Any, *,
+                  categories: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+                  members: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None) -> Dict[str, Any]:
+    """거시 카테고리 해석 — 카테고리 id · 한/영 어휘 · 구성 종목(^VIX·HYG·DX-Y.NYB 등)."""
+    categories = categories or S.global_regime_categories
+    members = members or S.macro_category_members
+    text = _norm_text(raw)
+    if not text:
+        return not_covered(text, "macro category")
+    q = text.lower()
+    try:
+        cats = list(((categories() or {}).get("categories") or {}).keys())
+    except Exception as e:
+        logger.warning("entity.resolver: global regime categories failed: %s", e)
+        return unavailable(text, "macro category", ["global regime summary"])
+    if not cats:
+        return unavailable(text, "macro category", ["global regime summary"])
+
+    hits: Dict[str, str] = {}
+    if q in cats:
+        hits[q] = "category_id"
+    for cat, words in _MACRO_WORDS.items():
+        if cat in cats and q in words:
+            hits.setdefault(cat, "category_word")
+    if not hits:
+        try:
+            mm = members() or {}
+        except Exception as e:
+            logger.warning("entity.resolver: macro members failed: %s", e)
+            return unavailable(text, "macro category", ["macro category members"])
+        m = mm.get(text.upper())
+        if m and m.get("category") in cats:
+            hits[m["category"]] = "category_member"
+    if len(hits) == 1:
+        cat, how = next(iter(hits.items()))
+        ent = {"id": cat, "type": "macro", "market": "global", "name": _MACRO_LABEL_KO.get(cat, cat)}
+        return _result("resolved", text, entity=ent, matched_by=how)
+    if hits:
+        return _result("ambiguous", text, candidates=[
+            {"id": c, "type": "macro", "market": "global", "reason": h, "call": _call_macro(c)} for c, h in hits.items()],
+            note="More than one macro category matches; pick one and call again.")
+    res = not_covered(text, "macro category")
+    res["available_categories"] = cats
+    return res
+
+
+# ─── 뉴스 (2026-10-18 2차 묶음) ────────────────────────────────────────
+
+def resolve_news(raw: Any, *, by_id: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None) -> Dict[str, Any]:
+    """뉴스 진입 키 — ① news_events.id 정확 일치(뉴스 1건) ② 그 밖은 제목 키워드(2~60자) 질의.
+
+    키워드는 해석 대상이 아니라 검색어라 ambiguous 가 없다 — 매치 0 이면 응답 본문에서 not_linked 로 말한다.
+    """
+    by_id = by_id or S.news_by_id
+    text = _norm_text(raw)
+    if not text:
+        return not_covered(text, "news item or keyword")
+    try:
+        row = by_id(text)
+    except Exception as e:
+        logger.warning("entity.resolver: news id lookup failed (%r): %s", text, e)
+        return unavailable(text, "news", ["news events"])
+    if row:
+        return _result("resolved", text, entity={"id": row["id"], "type": "news", "market": "global"},
+                       matched_by="news_id")
+    if len(text) < S.NEWS_KEYWORD_MIN:
+        return _result("not_covered", text, candidates=[],
+                       note=f"'{text}' is neither a news id nor a keyword of at least {S.NEWS_KEYWORD_MIN} characters.")
+    kw = text[:S.NEWS_KEYWORD_MAX]
+    return _result("resolved", text, entity={"id": f"keyword:{kw}", "type": "news_query", "market": "global",
+                                             "keyword": kw}, matched_by="keyword")

@@ -33,7 +33,12 @@ _TAIL = (
 
 
 def register_prompts(mcp) -> int:
-    """사용자 진입점 prompt 등록. 반환: 등록 개수."""
+    """사용자 진입점 prompt 등록. 반환: 등록 개수.
+
+    [2026-11-02 노출 표면 P1] prompt 본문은 호출자 티어가 볼 수 있는 도구만 부른다. 티어가 필요한 prompt 는
+    tier_registry.PROMPT_TIERS 에 적고 tier_middleware 가 목록·호출을 거른다(portfolio_review = pro).
+    """
+    from oneqaz_trading_mcp.tier_registry import current_caller_tier, tier_satisfies
 
     @mcp.prompt(
         name="market_brief",
@@ -58,11 +63,18 @@ def register_prompts(mcp) -> int:
     )
     def symbol_check(symbol: str, market_id: str = "crypto") -> str:
         """이 종목 어때? / should I look at X?"""
+        # [2026-11-02 노출 표면 P1] 3단계는 호출자 티어가 볼 수 있는 도구로 — 판단 로그(get_decisions)는 pro
+        if tier_satisfies(current_caller_tier(), "pro"):
+            step3 = f"3. `get_decisions(market_id=\"{market_id}\")` — 시스템이 실제로 무엇을 했는지\n"
+        else:
+            step3 = (f"3. `get_trade_history(market_id=\"{market_id}\", symbol=\"{symbol}\")` — "
+                     "청산된 가상매매 결과(청산 24시간 뒤 공개)\n")
         return (
             f"{market_id} 의 {symbol} 를 점검해줘:\n"
             f"1. `get_signals(market_id=\"{market_id}\", symbol=\"{symbol}\")` — 현재 시그널\n"
-            f"2. `get_signal_detail(market_id=\"{market_id}\", symbol=\"{symbol}\")` — 근거와 이력\n"
-            f"3. `get_latest_decisions(market_id=\"{market_id}\")` — 시스템이 실제로 무엇을 했는지\n"
+            f"2. `explain_decision(market_id=\"{market_id}\", symbol=\"{symbol}\", include=[\"history\", \"feedback\"])`"
+            " — 근거와 이력\n"
+            + step3 +
             "⚠️ `reason` 안의 승률/신뢰도는 **미보정 값**이다(`reason_uncalibrated` 플래그 확인). "
             "확률로 인용하지 말고 `confidence_calibrated` 를 써라."
             + _TAIL
@@ -80,7 +92,7 @@ def register_prompts(mcp) -> int:
             "1. `get_prediction_accuracy()` — 카테고리별 적중률 (`sample_count >= 3` 만)\n"
             "2. `get_structure_calibration()` — **`baseline.skill_pp` 를 반드시 함께 읽어라.** "
             "3-class 문제라 다수 클래스 기준선이 38~53% 다. 절대 적중률만 인용하면 오독이다\n"
-            "3. `get_feature_governance_state()` — 통계 검증을 통과한 feature 비율\n"
+            "3. `get_signal_calibration()` — 시그널 점수 구간별 적중률(보정)\n"
             "4. `get_ledger_integrity()` — 예측 원장 해시체인 (사후 수정 불가 증명)\n"
             "적중률이 기준선보다 **낮으면 낮다고 그대로 보고해라.**"
             + _TAIL
@@ -97,7 +109,7 @@ def register_prompts(mcp) -> int:
             f"{market_id} 의 페이퍼 포트폴리오를 정리해줘:\n"
             f"1. `get_positions(market_id=\"{market_id}\")` — 보유 현황\n"
             f"2. `analyze_trades(market_id=\"{market_id}\")` — 최근 거래 패턴\n"
-            f"3. `get_losing_trades(market_id=\"{market_id}\")` — 손실 구간의 공통점\n"
+            f"3. `get_trade_history(market_id=\"{market_id}\", outcome=\"loss\")` — 손실 구간의 공통점\n"
             "⚠️ `stats` 는 **스캔 전체 기준**이고 행 배열은 페이지다(`stats_scope` 참조). "
             "승률을 반환 행수로 나눠 계산하지 마라."
             + _TAIL

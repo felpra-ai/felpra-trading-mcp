@@ -43,6 +43,7 @@ from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import Field
 
+from oneqaz_trading_mcp.compliance import to_bias as _to_bias
 from oneqaz_trading_mcp.resources.resource_response import DISCLAIMER_TEXT, to_resource_text
 
 logger = logging.getLogger("MarketMCP")
@@ -72,7 +73,9 @@ _MCP_INSTANCE: Any = None
 _CACHE_REF: Any = None
 
 # 코퍼스 인메모리 캐시 (모듈 수준 — server cache 와 독립, 테스트 경로에서도 동작)
-_corpus_cache: Dict[str, Any] = {"built_at": 0.0, "entries": None}
+# [2026-11-02 노출 표면 P1] 호출자 티어별 — 카탈로그 파트는 그 티어가 볼 수 있는 tool·resource 만 담는다
+#   (종전 단일 캐시면 internal 호출이 만든 코퍼스가 무료 호출자에게 운영자 전용 항목을 보였다).
+_corpus_cache: Dict[str, Dict[str, Any]] = {}
 
 # market id 정규화 (resolver / signal 경로 공용)
 _MARKET_ALIASES = {
@@ -123,7 +126,7 @@ def _flat_envelope(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 코퍼스 빌드 (catalog + strong signals)
+# 코퍼스 빌드 (catalog + 시장별 |점수| 순위 예시 signals)
 # ---------------------------------------------------------------------------
 
 async def _build_corpus(mcp_server: Any) -> List[Dict[str, Any]]:
@@ -201,7 +204,7 @@ async def _build_corpus(mcp_server: Any) -> List[Dict[str, Any]]:
                 "market": market,
             })
 
-    # 2) 시장 3개의 combined 최신 강한 시그널 top-20 (_strong_signals_for_market 재사용)
+    # 2) 시장 3개의 combined 최신 |점수| 순위 예시 top-20 (_strong_signals_for_market 재사용)
     try:
         from oneqaz_trading_mcp.tools.daily_brief import _strong_signals_for_market
         for market in _SIGNAL_MARKETS:
@@ -218,15 +221,16 @@ async def _build_corpus(mcp_server: Any) -> List[Dict[str, Any]]:
                 if not sym or sym in seen_syms:
                     continue
                 seen_syms.add(sym)
-                action = (s.get("action") or "").upper()
+                # [2026-10-18 첫접촉 D1] 제목·설명에 엔진 행동 라벨(BUY/SELL) 대신 점수·bias(±0.1)
+                bias = _to_bias(s.get("signal_score"))
                 entries.append({
                     "id": f"signal:{market}:{sym}",
-                    "title": f"{sym} {action} signal ({market})",
+                    "title": f"{sym} signal score ({market}, bias {bias})",
                     "url": f"{_BASE_URL}#signal:{market}:{sym}",
                     "name": sym,
                     "purpose": (
-                        f"{market} latest combined {action} signal — "
-                        f"score {s.get('signal_score')}, confidence {s.get('confidence')}"
+                        f"{market} latest combined signal — score {s.get('signal_score')} "
+                        f"(bias {bias}; ranking, not a hit-rate confidence), raw confidence {s.get('confidence')}"
                     ),
                     "symbol": sym,
                     "market": market,
@@ -238,18 +242,32 @@ async def _build_corpus(mcp_server: Any) -> List[Dict[str, Any]]:
 
 
 async def _get_corpus(force: bool = False) -> List[Dict[str, Any]]:
-    """TTL 10분 인메모리 캐시 경유 코퍼스 조회."""
+    """TTL 10분 인메모리 캐시 경유 코퍼스 조회 — 호출자 티어별."""
+    from oneqaz_trading_mcp.tier_registry import current_caller_tier
+    tier = current_caller_tier()
     now = time.time()
+    slot = _corpus_cache.get(tier)
     if (
         not force
-        and _corpus_cache["entries"] is not None
-        and now - _corpus_cache["built_at"] < _CORPUS_TTL_SEC
+        and slot is not None
+        and now - slot["built_at"] < _CORPUS_TTL_SEC
     ):
-        return _corpus_cache["entries"]
-    entries = await _build_corpus(_MCP_INSTANCE)
-    _corpus_cache["entries"] = entries
-    _corpus_cache["built_at"] = now
+        return slot["entries"]
+    # 카탈로그 파트는 mcp.list_tools()/list_resources() 를 거쳐 같은 요청의 티어로 이미 걸러진다(tier_middleware).
+    # 시장 의도 resource(1-b) 등 직접 넣는 항목까지 한 번 더 거른다.
+    entries = [e for e in await _build_corpus(_MCP_INSTANCE) if _entry_visible(e, tier)]
+    _corpus_cache[tier] = {"built_at": now, "entries": entries}
     return entries
+
+
+def _entry_visible(entry: Dict[str, Any], tier: str) -> bool:
+    from oneqaz_trading_mcp.tier_registry import resource_visible, tool_visible
+    eid = str(entry.get("id") or "")
+    if eid.startswith("tool:"):
+        return tool_visible(eid[len("tool:"):], tier)
+    if eid.startswith("resource:"):
+        return resource_visible(eid[len("resource:"):], tier)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +429,7 @@ def _symbol_result(h: Dict[str, Any]) -> Dict[str, Any]:
     if h["kind"] == "signal":
         return {
             "id": f"signal:{mkt}:{sym}",
-            "title": f"{sym}{nm} — latest research signal ({_MARKET_TITLE[mkt]})",
+            "title": f"{sym}{nm} — latest signal ({_MARKET_TITLE[mkt]})",
             "url": f"{_BASE_URL}#signal:{mkt}:{sym}",
         }
     uri = f"market://{mkt}/structure"
@@ -552,6 +570,26 @@ async def _fetch_resource_doc(uri: str) -> Dict[str, Any]:
     doc_id = f"resource:{uri}"
     url = f"{_BASE_URL}#resource:{uri}"
 
+    # [2026-11-02 노출 표면 P1] resources/read 와 같은 티어 표 — fetch 가 우회로가 되지 않게 resolver 앞에서 거른다.
+    from oneqaz_trading_mcp.tier_registry import (check_access, current_caller_tier, is_classified_resource,
+                                    tier_blocked_message)
+    _tier = current_caller_tier()
+    if _tier != "internal":
+        _ok, _need = (check_access("resource", uri, _tier) if is_classified_resource(uri) else (False, None))
+        if not _ok:
+            return _flat_envelope({
+                "id": doc_id,
+                "title": f"{uri} (not available)",
+                "text": json.dumps({
+                    "error": True,
+                    "error_code": f"tier_blocked_{_need}" if _need else "no_data",
+                    "reason": (tier_blocked_message("resource", _need, _tier) if _need
+                               else "unknown resource — use the search tool to discover valid ids"),
+                }, ensure_ascii=False),
+                "url": url,
+                "metadata": {"kind": "resource", "uri": uri, "error": "tier_blocked" if _need else "not_found"},
+            })
+
     # server cache 가 있으면 짧게 캐시 (동일 uri 반복 fetch 보호)
     cache_key = f"searchfetch_res_{uri}"
     if _CACHE_REF is not None:
@@ -675,7 +713,7 @@ async def _fetch_tool_doc(name: str) -> Dict[str, Any]:
         f"{desc}\n\n"
         f"How to call: invoke via the MCP JSON-RPC method tools/call on {_BASE_URL} "
         f"with {{\"name\": \"{name}\", \"arguments\": {{...}}}}. "
-        "Every response carries a disclaimer — research information only, not investment advice."
+        "Every response carries a disclaimer — not investment advice or a recommendation to buy or sell."
     )
     return _flat_envelope({
         "id": doc_id,
@@ -698,7 +736,7 @@ def _latest_combined_signal(market: str, symbol: str) -> Optional[Dict[str, Any]
     conn = open_schema_connection(schema, readonly=True)
     try:
         row = conn.execute(
-            "SELECT symbol, interval, action, signal_score, confidence, "
+            "SELECT symbol, interval, signal_score, confidence, "
             "current_price, timestamp FROM signals "
             "WHERE symbol = ? AND interval = 'combined' "
             "ORDER BY timestamp DESC LIMIT 1",
@@ -710,11 +748,13 @@ def _latest_combined_signal(market: str, symbol: str) -> Optional[Dict[str, Any]
             "market_id": market,
             "symbol": row["symbol"] if isinstance(row, dict) else row[0],
             "interval": row["interval"] if isinstance(row, dict) else row[1],
-            "action": row["action"] if isinstance(row, dict) else row[2],
-            "signal_score": _safe_float(row["signal_score"] if isinstance(row, dict) else row[3]),
-            "confidence": _safe_float(row["confidence"] if isinstance(row, dict) else row[4]),
-            "price": _safe_float(row["current_price"] if isinstance(row, dict) else row[5]),
-            "timestamp": int(row["timestamp"] if isinstance(row, dict) else row[6]),
+            # [2026-10-18 첫접촉 D1] 엔진 행동 라벨(action) 미노출 — 이 문서는 text(JSON 문자열)로 실려
+            #   경계 변환이 걷어낼 수 없으므로 원천에서 뺀다. bias = to_bias(signal_score), ±0.1.
+            "signal_score": _safe_float(row["signal_score"] if isinstance(row, dict) else row[2]),
+            "bias": _to_bias(row["signal_score"] if isinstance(row, dict) else row[2]),
+            "confidence_raw": _safe_float(row["confidence"] if isinstance(row, dict) else row[3]),
+            "price": _safe_float(row["current_price"] if isinstance(row, dict) else row[4]),
+            "timestamp": int(row["timestamp"] if isinstance(row, dict) else row[5]),
         }
     finally:
         conn.close()
@@ -783,17 +823,18 @@ async def _fetch_signal_doc(rest: str) -> Dict[str, Any]:
             "url": url,
             "metadata": {"kind": "signal", "market": market, "symbol": symbol, "error": "no_data"},
         })
-    action = (sig.get("action") or "").upper()
     return _flat_envelope({
         "id": doc_id,
-        "title": f"{sig.get('symbol')} {action} signal ({market})",
+        "title": f"{sig.get('symbol')} signal score ({market}, bias {sig.get('bias')})",
         "text": to_resource_text(sig),
         "url": url,
         "metadata": {
             "kind": "signal",
             "market": market,
             "symbol": sig.get("symbol"),
-            "note": "paper-trading research signal, not a buy/sell recommendation",
+            # [2026-10-19] 시그널은 실시간 시세로 계산한 값 — '가상매매' 표기는 매매 결과에만(compliance.PAPER_TRADING_*)
+            "note": "computed from live market prices, recalculated every 5–15 minutes; not investment advice; "
+                    "the score is a ranking, not a hit-rate confidence",
         },
     })
 
@@ -836,7 +877,7 @@ def register_search_fetch_tools(mcp, cache):
     _MCP_INSTANCE = mcp
     _CACHE_REF = cache
 
-    @mcp.tool(title='Search', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Search', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def search(
         query: Annotated[str, Field(
             description='free-text search string (English/Korean, symbols like BTC/AAPL)'
@@ -844,18 +885,18 @@ def register_search_fetch_tools(mcp, cache):
     ) -> SearchResult:
         """
         Purpose: ChatGPT-connector-standard discovery search over OneQAZ's live surface —
-            tools, resources, and the latest strong combined signals across crypto /
+            tools, resources, and the latest score-ranked combined signals across crypto /
             kr_stock / us_stock. Returns result ids consumable by the `fetch` tool.
         Triggers: ChatGPT connectors and Deep Research call this automatically for any
             user query routed to OneQAZ ("bitcoin signal", "prediction accuracy",
             "korean stocks today", ...). Other AI clients may use it as a keyword
-            entry point when unsure which tool/resource to call.
+            starting point when unsure which tool/resource to call.
         When to call: first step of connector-style discovery. MCP-native clients can
             instead browse tools/list + resources/list directly.
         Prerequisites: none.
         Next steps: pass any result id to `fetch` for the full document.
         Caveats: corpus is rebuilt at most every 10 minutes (tool/resource catalog +
-            top-20 strong signals per market). Ticker / company-name queries (BTC, NVDA,
+            top-20 signals by |score| per market). Ticker / company-name queries (BTC, NVDA,
             삼성전자) resolve to `signal:{market}:{symbol}` first; market words (S&P, KOSPI,
             crypto) surface that market's resources. Every result id is fetchable. Empty
             results come with a `note` explaining coverage.
@@ -866,7 +907,7 @@ def register_search_fetch_tools(mcp, cache):
         entries = await _get_corpus()
         return _flat_envelope(await _search_v2(query, entries))
 
-    @mcp.tool(title='Fetch Document', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Fetch Document', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def fetch(
         id: Annotated[str, Field(
             description='document id — "tool:{name}", "resource:{uri}", or "signal:{market}:{symbol}" (market: crypto / kr_stock / us_stock)'
@@ -878,14 +919,14 @@ def register_search_fetch_tools(mcp, cache):
             call it; `resource:{uri}` returns the resource's live data (core resources
             resolved server-side — also the bridge for clients without MCP resource
             support, e.g. Gemini); `signal:{market}:{symbol}` returns the symbol's
-            latest combined research signal.
+            latest combined signal.
         Triggers: ChatGPT connectors / Deep Research call this after `search`. Clients
             without MCP resource support can call it directly with a known resource id,
             e.g. fetch("resource:market://global/summary").
         When to call: whenever the full content behind a search result id is needed.
         Prerequisites: a valid id — from `search` results or a known namespace id.
         Next steps: for tool docs, call the named tool via tools/call; for signals,
-            get_signal_detail / explain_decision for deeper evidence.
+            explain_decision for deeper evidence.
         Caveats: uncovered resource uris return description-only text (no fabricated
             data). `text` is a JSON document for resource/signal ids.
         Output: {id, title, text, url, metadata, disclaimer, is_investment_advice,

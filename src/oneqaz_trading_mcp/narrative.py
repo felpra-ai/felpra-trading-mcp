@@ -160,7 +160,7 @@ interpretation the AI agent does not have access to.
 4. **Respect what the context IS**:
    - prediction_accuracy = the track record of OneQAZ's macro forecasts (hit rates vs
      baselines). It says NOTHING about current prices or market conditions.
-   - explain_decision = one symbol's research signal, the system's latest decision and
+   - explain_decision = one symbol's signal, the system's latest decision and
      pooled historical outcomes for that signal type.
    - daily_brief = a cross-market overview (ranked signals, paper trades, predictions).
 
@@ -174,7 +174,7 @@ interpretation the AI agent does not have access to.
    NEVER copy raw numbers as text; always translate to specialist meaning.
 
 8. **Describe, never advise**: no buy/sell/hold/avoid instructions or recommendations
-   in any field — OneQAZ output is research information, not investment advice.
+   in any field — OneQAZ output is market information, not investment advice.
    Do not claim change over time (improving / rising / declining trend) unless Data
    contains a time comparison. Use market names exactly as given (crypto / kr_stock /
    us_stock) — do not guess exchanges such as KOSPI or NASDAQ."""
@@ -243,32 +243,36 @@ def _prompt_digest(context_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
                 f"(a skill score, not a hit rate; 0 = no better than persistence)"
                 for e in (data.get("edge_cells") or [])[:5]
             ],
-            "anti_predictive_cells_count": len(data.get("anti_predictive_cells") or []),
+            # [2026-10-18 첫접촉 T8] 목록은 [:10] 로 잘려 실린다 — 개수는 총량 필드로.
+            "anti_predictive_cells_count": (data.get("anti_predictive_cells_total")
+                                            if isinstance(data.get("anti_predictive_cells_total"), int)
+                                            else len(data.get("anti_predictive_cells") or [])),
             "persistence_method": meta.get("persistence_method"),
         }
     if context_type == "explain_decision":
         sig = data.get("signal") or {}
-        rec = data.get("overall_recommendation") or {}
-        basis = rec.get("basis") or {}
+        # [2026-10-18 첫접촉 D4] overall_recommendation(verdict) → overall_assessment(score·bias·근거)
+        rec = data.get("overall_assessment") or {}
+        basis = rec.get("evidence_basis") or {}
+        sim = basis.get("simulated_execution") or {}
         trace = sig.get("score_trace") if isinstance(sig.get("score_trace"), dict) else {}
         roles = []
         for iv, r in ((trace or {}).get("stage1_role_scores") or {}).items():
             if isinstance(r, dict):
                 roles.append(f"{iv} {r.get('role')} {_f(r.get('score'), 2)}")
         return {
-            "what_this_is": "One symbol's latest research signal, the system's latest decision and pooled history.",
+            "what_this_is": "One symbol's latest signal, the system's latest decision and pooled history.",
             "symbol": data.get("symbol"),
             "market_id": data.get("market_id"),
-            "signal_action": sig.get("action"),
             "signal_score": _f(sig.get("signal_score")),
+            "signal_bias": rec.get("bias"),
             "pattern_type": sig.get("pattern_type"),
             "market_condition": sig.get("market_condition"),
             "signal_reason": sig.get("reason"),
             "role_scores": roles,
-            "verdict": rec.get("verdict"),
-            "verdict_text": rec.get("text"),
-            "latest_decision": basis.get("latest_decision"),
-            "already_holding": basis.get("already_holding"),
+            "assessment_text": rec.get("text"),
+            "latest_simulated_execution": sim.get("event"),
+            "already_holding": sim.get("already_holding"),
             "historical_class": basis.get("historical_class"),
             "historical_hit_rate": _f(basis.get("historical_hit_rate")),
             "historical_avg_profit_pct": _f(basis.get("historical_avg_profit_pct")),
@@ -293,7 +297,7 @@ def _prompt_digest(context_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(c, dict):
                 cats.append({k: c.get(k) for k in ("category", "sample_count") if c.get(k) is not None})
         return {
-            "what_this_is": "Cross-market overview: ranked research signals, last-24h paper trades, active forecasts.",
+            "what_this_is": "Cross-market overview: ranked signals, last-24h paper trades, active forecasts.",
             "market": data.get("market"),
             # [2026-10-14] 순서 = 시장별 |score|. 강도 판정 아님 — 구간 실측 적중률을 시장 평균과 비교해 말할 것.
             "example_signals_by_abs_score_not_strength": sigs,
@@ -515,18 +519,19 @@ def _fallback_narrative(context_type: str, data: Dict[str, Any]) -> Dict[str, An
 
     if context_type == "explain_decision":
         sym = data.get("symbol") or "this symbol"
-        verdict = (data.get("overall_recommendation") or {}).get("verdict", "?")
-        # [2026-10-07] 뉴스는 verdict 에 쓰지 않는다(시장 전체·UNVERIFIED) — "뉴스 반영" 문구 제거
+        a = data.get("overall_assessment") or {}
+        bias = a.get("bias") or "n/a"
+        # [2026-10-18 첫접촉 D4] verdict 폐기 — 점수 부호(bias)만. 뉴스는 쓰지 않는다(시장 전체·UNVERIFIED).
         return {
             "ko": {
-                "headline": f"{sym} — 시스템 판단: {verdict}",
-                "evidence": ["멀티 타임프레임 역할 점수 기반", "최근 결정·과거 패턴(전 종목 합산) 반영"],
-                "what_to_watch": "verdict 의 basis(판정 입력) 확인",
+                "headline": f"{sym} — 점수 부호: {bias}",
+                "evidence": ["멀티 타임프레임 역할 점수 기반", "최근 시뮬 체결·과거 패턴(전 종목 합산) 병기"],
+                "what_to_watch": "overall_assessment.evidence_basis(입력·규칙) 확인",
             },
             "en": {
-                "headline": f"{sym} — system verdict: {verdict}",
-                "evidence": ["multi-timeframe role scores", "latest decision + pooled historical pattern"],
-                "what_to_watch": "check the verdict's basis (inputs used)",
+                "headline": f"{sym} — score bias: {bias}",
+                "evidence": ["multi-timeframe role scores", "latest simulated execution + pooled historical pattern"],
+                "what_to_watch": "check overall_assessment.evidence_basis (inputs and rules)",
             },
         }
 
@@ -536,7 +541,7 @@ def _fallback_narrative(context_type: str, data: Dict[str, Any]) -> Dict[str, An
         d = _prompt_digest("prediction_accuracy", data)
         n = d.get("forecast_cells") or 0
         edges = data.get("edge_cells") or []
-        n_edge = len(edges)
+        n_edge = data.get("edge_cells_total") if isinstance(data.get("edge_cells_total"), int) else len(edges)
         n_anti = d.get("anti_predictive_cells_count") or 0
         beat, with_maj = d.get("cells_beating_majority_baseline") or 0, d.get("cells_with_majority_baseline") or 0
         ev_ko = [f"persistence 를 유의하게 이긴 셀 {n_edge}개, 유의하게 못한 셀 {n_anti}개"]

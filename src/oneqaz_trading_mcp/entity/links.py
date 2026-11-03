@@ -60,22 +60,27 @@ def make_link(*, target: Dict[str, Any], relation: str, kind: str, metric: str,
 
 
 def sort_links(links: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """정렬: member_of → statistical(|value| 내림차순) → hypothesis → tag(최신순) → has_member(입력 순) → market_wide."""
+    """정렬: member_of → hypothesis(|value| 내림차순) → statistical(|value| 내림차순) → tag(집계 n 내림차순 → 최신순)
+    → has_member(입력 순) → market_wide.
+
+    hypothesis 가 statistical 앞인 이유(2026-10-18): 거시 downstream 은 시장 가설(최대 3) 뒤에 종목 lead-lag(수십)이
+    오는데, statistical 이 앞이면 잘림이 시장 연결을 먼저 지운다. 1차 묶음 섹션은 두 kind 가 섞이지 않아 순서 불변.
+    """
     def key(lk: Dict[str, Any]) -> Tuple:
         ev = lk["evidence"]
         if lk.get("scope") == "market_wide":
-            return (9, 0.0, "")
+            return (9, 0.0, 0.0)
         if lk["relation"] == "member_of":
-            return (0, 0.0, "")
+            return (0, 0.0, 0.0)
         kind = ev["kind"]
-        if kind == "statistical":
-            return (1, -abs(ev.get("value") or 0.0), "")
         if kind == "hypothesis":
-            return (2, -abs(ev.get("value") or 0.0), "")
+            return (1, -abs(ev.get("value") or 0.0), 0.0)
+        if kind == "statistical":
+            return (2, -abs(ev.get("value") or 0.0), 0.0)
         if kind == "tag":
             ts = epoch_from_any(ev.get("as_of")) or 0.0
-            return (3, -ts, "")
-        return (4, 0.0, "")
+            return (3, -float(ev.get("n") or 0), -ts)
+        return (4, 0.0, 0.0)
     return sorted(links, key=key)  # 안정 정렬 — has_member 는 호출부가 정한 순서를 유지
 
 
@@ -204,7 +209,10 @@ def cross_layer_links(market: str, rows: List[Dict[str, Any]], validation: Dict[
                       structure: Optional[Dict[str, Any]] = None) -> Tuple[List, int]:
     """direction='follow' : 이 종목이 뒤따르는 상위계층 (entity lags target)
        direction='basket' : 이 그룹 바스켓이 앞서는 종목 (entity leads target)
+       direction='macro'  : 이 거시 카테고리의 구성 종목이 앞서는 종목 (entity leads target, lead_symbol 명시)
     stable=true · n≥60 · 유한값만 (writer 의 FDR·반분 안정 통과분)."""
+    if direction not in ("follow", "basket", "macro"):
+        raise ValueError(f"invalid cross-layer direction {direction!r}")
     out, excluded = [], 0
     for r in rows:
         corr, n = S.num(r.get("correlation")), int(r.get("sample_size") or 0)
@@ -215,12 +223,16 @@ def cross_layer_links(market: str, rows: List[Dict[str, Any]], validation: Dict[
             target, rel = _lead_target(market, r, macro_members, structure), "lags"
         else:
             target, rel = {"id": r.get("follow_symbol"), "type": "symbol", "market": market}, "leads"
+        extra = {"p_value": _round_p(r.get("p_value")), "stable": True,
+                 "window": f"{int(r.get('lookback_days') or 0)}d", "bar": "1d",
+                 "lead_layer": r.get("lead_layer")}
+        if direction == "macro":
+            # 카테고리는 여러 계기의 묶음이다 — 실제로 앞선 계기(^VIX·HYG·ZN=F …)를 적는다
+            extra["lead_symbol"] = r.get("lead_symbol")
         out.append(make_link(
             target=target, relation=rel, kind="statistical", metric="pearson_rho_lagged_daily_return",
             value=round(corr, 3), n=n, lag_days=int(r.get("lag_days") or 0),
-            extra={"p_value": _round_p(r.get("p_value")), "stable": True,
-                   "window": f"{int(r.get('lookback_days') or 0)}d", "bar": "1d",
-                   "lead_layer": r.get("lead_layer")},
+            extra=extra,
             as_of=r.get("computed_at"), source_table="agent_history.cross_layer_links",
             validation=validation,
         ))
@@ -317,7 +329,8 @@ def news_links(rows: List[Dict[str, Any]], *, metric: str, scope: str,
     for r in rows:
         title = (r.get("title_en") or r.get("title") or "").strip()
         t: Dict[str, Any] = {
-            "id": f"news:{r.get('id')}", "type": "news",
+            # news_events.id 는 이미 'news:' 접두사를 가진다 — 원 id 그대로(get_news_context 진입 키와 같게)
+            "id": r.get("id"), "type": "news",
             "item_kind": _ITEM_KIND.get(str(r.get("source") or "").lower(), "news"),
             "title": title[:160], "source": r.get("source"),
             "published_at": iso_from_any(r.get("published_at")),
@@ -335,22 +348,180 @@ def news_links(rows: List[Dict[str, Any]], *, metric: str, scope: str,
 
 # ─── 거시 가설 (influence map) ───────────────────────────────────────────
 
+_HYPOTHESIS_VALIDATION = {
+    "status": "tracked_separately", "tool": "get_prediction_accuracy",
+    "note": "Forward hit rates of macro-category regime calls are reported per (category, market, lag) by "
+            "get_prediction_accuracy.",
+}
+
+
+def _hypothesis_link(target: Dict[str, Any], relation: str, cell: Dict[str, Any], tuned_ts: Any) -> Dict[str, Any]:
+    eff = cell.get("effective") or {}
+    tuned = eff.get("source") == "backtest_tuning"
+    return make_link(
+        target=target, relation=relation, kind="hypothesis",
+        metric="prior_sensitivity", value=S.num(eff.get("sensitivity")),
+        n=int(eff.get("sample_count") or 0) if tuned else None,
+        # [2026-10-28 KD6(a)] 튜닝값이면 셀별 튜닝 시각·정지 표기(trust_layer.tuning_staleness) — 엔진은 stale 이어도 쓴다
+        extra={"lag_hours": S.num(eff.get("lag_hours")), "value_source": eff.get("source"),
+               **({k: eff.get(k) for k in ("tuned_at", "stale", "stale_reason")} if tuned else {})},
+        as_of=tuned_ts if tuned else None,
+        source_table="market_global.backtest_tuning" if tuned else "market/global_regime/profiles.py",
+        validation=dict(_HYPOTHESIS_VALIDATION),
+    )
+
+
 def macro_hypothesis_links(market: str, cells: Dict[str, Dict[str, Any]],
                            tuned_at: Dict[str, Any]) -> List[Dict[str, Any]]:
     """entity(시장) affected_by 거시 카테고리 — 엔진이 쓰는 사전값/튜닝값(가설)이지 측정된 인과가 아니다."""
+    return [_hypothesis_link({"id": cat, "type": "macro_category"}, "affected_by", cell, tuned_at.get(cat))
+            for cat, cell in cells.items()]
+
+
+def macro_market_links(cells: Dict[str, Dict[str, Any]], tuned_at: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """entity(거시 카테고리) affects 시장 — macro_hypothesis_links 의 역방향, 같은 셀(마스터 시장 id 키)."""
     out = []
-    for cat, cell in cells.items():
-        eff = cell.get("effective") or {}
-        tuned = eff.get("source") == "backtest_tuning"
+    for master_id, cell in cells.items():
+        m = S.MASTER_TO_MARKET.get(master_id)
+        if m:
+            out.append(_hypothesis_link({"id": m, "type": "market"}, "affects", cell, tuned_at.get(master_id)))
+    return out
+
+
+# ─── 거시 ↔ 거시 lead-lag (macro_causality_graph) ────────────────────────
+
+# writer(`agent_history/core/macro_causality.py`) 자체 기준을 그대로 쓴다. writer 는 전 조합을 저장하고
+# |ρ| ≥ 0.15 · p < 0.05 를 '유의' 로 센다 — 다중검정 보정은 없다(7 카테고리 × 6 × lag 5 = 최대 210 검정).
+MACRO_GRAPH_MIN_N = 30
+MACRO_GRAPH_MIN_ABS = 0.15
+MACRO_GRAPH_MAX_P = 0.05
+
+
+def macro_graph_links(category: str, rows: List[Dict[str, Any]]) -> Tuple[List, List, Dict[str, int]]:
+    """(upstream: 이 카테고리를 앞서는 카테고리 = entity lags target, peers: 이 카테고리가 앞서는 카테고리 =
+    entity leads target, 집계 {rows, nan, below_threshold}). 같은 상대·방향은 |ρ| 최대 lag 1개만."""
+    best: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    cnt = {"nan": 0, "below_threshold": 0, "rows": 0}
+    for r in rows:
+        if r.get("effect_category") == category:
+            other, rel = r.get("cause_category"), "lags"
+        elif r.get("cause_category") == category:
+            other, rel = r.get("effect_category"), "leads"
+        else:
+            continue
+        cnt["rows"] += 1
+        if S.is_nan_value(r.get("correlation")):
+            cnt["nan"] += 1
+            continue
+        corr, n, p = S.num(r.get("correlation")), int(r.get("sample_size") or 0), S.num(r.get("p_value"))
+        if (corr is None or n < MACRO_GRAPH_MIN_N or abs(corr) < MACRO_GRAPH_MIN_ABS
+                or p is None or p >= MACRO_GRAPH_MAX_P):
+            cnt["below_threshold"] += 1
+            continue
+        k = (other, rel)
+        if k not in best or abs(corr) > abs(S.num(best[k]["correlation"]) or 0):
+            best[k] = r
+    up, peers = [], []
+    for (other, rel), r in best.items():
+        lk = make_link(
+            target={"id": other, "type": "macro_category"}, relation=rel, kind="statistical",
+            metric="pearson_rho_lagged_daily_return", value=round(S.num(r["correlation"]), 3),
+            n=int(r["sample_size"]), lag_days=int(r["lag_days"]),
+            extra={"p_value": _round_p(r.get("p_value")), "window": "365d", "bar": "1d",
+                   "selection": "writer threshold |rho|>=0.15 and p<0.05, no multiple-testing correction"},
+            as_of=r.get("computed_at"), source_table="agent_history.macro_causality_graph",
+            validation=NOT_FORWARD_TESTED,
+        )
+        (up if rel == "lags" else peers).append(lk)
+    return up, peers, cnt
+
+
+# ─── 뉴스 1건 / 키워드 질의의 태그 ───────────────────────────────────────
+
+_NO_SYMBOL = ("", "GLOBAL", "GLOBAL_NEWS")
+TAG_BASIS = {
+    "market": "source_routing",          # 수집원이 어느 시장 피드인지로 정한다
+    "symbol": "issuer_feed",             # 공시·수급 등 종목 단위 수집원
+    "topic": "keyword_or_source_rule",   # RSS = 제목·요약 키워드 규칙 / 리서치·FRED 등 = 수집원 고정값
+}
+
+
+def _macro_for_topic(tag: str) -> List[Dict[str, str]]:
+    return [{"category": cat, "match": how} for cat, pairs in S.MACRO_NEWS_TAGS.items()
+            for t, how in pairs if t == tag]
+
+
+def _tag_target(kind: str, value: str, market: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if kind == "market":
+        m = S.MASTER_TO_MARKET.get(value)
+        return {"id": m, "type": "market"} if m else None
+    if kind == "symbol":
+        if value.upper() in _NO_SYMBOL:
+            return None
+        t: Dict[str, Any] = {"id": value, "type": "symbol"}
+        if market:
+            t["market"] = market
+        return t
+    t = {"id": value, "type": "news_topic"}
+    mc = _macro_for_topic(value)
+    if mc:
+        t["macro_categories"] = mc
+    return t
+
+
+def news_item_tag_links(row: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """뉴스 1건 tagged_with 시장·종목·주제 (수집 파이프라인 규칙 태그). (links, 매핑 못한 시장 태그 수)."""
+    out, unmapped = [], 0
+    markets = [str(x) for x in (row.get("target_markets") or [])]
+    first_m = next((S.MASTER_TO_MARKET[x] for x in markets if x in S.MASTER_TO_MARKET), None)
+    topics = row.get("macro_categories") if isinstance(row.get("macro_categories"), list) else []
+    items = ([("market", x) for x in markets] + [("symbol", str(row.get("symbol") or ""))]
+             + [("topic", str(x)) for x in topics])
+    for kind, value in items:
+        t = _tag_target(kind, value, first_m)
+        if t is None:
+            if kind == "market":
+                unmapped += 1
+            continue
         out.append(make_link(
-            target={"id": cat, "type": "macro_category"}, relation="affected_by", kind="hypothesis",
-            metric="prior_sensitivity", value=S.num(eff.get("sensitivity")),
-            n=int(eff.get("sample_count") or 0) if tuned else None,
-            extra={"lag_hours": S.num(eff.get("lag_hours")), "value_source": eff.get("source")},
-            as_of=tuned_at.get(cat) if tuned else None,
-            source_table="market_global.backtest_tuning" if tuned else "market/global_regime/profiles.py",
-            validation={"status": "tracked_separately", "tool": "get_prediction_accuracy",
-                        "note": "Forward hit rates of macro-category regime calls are reported per "
-                                "(category, market, lag) by get_prediction_accuracy."},
+            target=t, relation="tagged_with", kind="tag", metric=f"news_{kind}_tag", value=None, n=None,
+            as_of=row.get("published_at"), source_table="external_context.news_events",
+            extra={"tag_basis": TAG_BASIS[kind]},
+        ))
+    return out, unmapped
+
+
+def news_cluster_link(cluster: Dict[str, Any]) -> Dict[str, Any]:
+    """뉴스 1건 member_of 클러스터 — 제목 단어집합 유사도 규칙(external_context/core/news_cluster.py)."""
+    return make_link(
+        target={"id": cluster.get("cluster_id"), "type": "news_cluster",
+                "items": int(cluster.get("event_count") or 0),
+                "representative_news_id": cluster.get("representative_news_id"),
+                "first_published_at": iso_from_any(cluster.get("first_published_at")),
+                "last_published_at": iso_from_any(cluster.get("last_published_at"))},
+        relation="member_of", kind="definitional", metric="title_similarity_cluster", value=None, n=None,
+        as_of=cluster.get("updated_at"), source_table="external_context.news_clusters",
+    )
+
+
+def keyword_tag_links(agg: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """키워드 질의 결과의 태그 집계 → {market, symbol, topic: links}. n = 그 태그를 단 매치 기사 수."""
+    out: Dict[str, List[Dict[str, Any]]] = {"market": [], "symbol": [], "topic": []}
+    for r in agg:
+        k = r.get("k")
+        if k not in ("market", "symbol", "tag"):
+            continue
+        kind = "topic" if k == "tag" else k
+        value, market = str(r.get("v") or ""), None
+        if kind == "symbol":
+            value, _, master = value.partition("|")
+            market = S.MASTER_TO_MARKET.get(master)
+        t = _tag_target(kind, value, market)
+        if t is None:
+            continue
+        out[kind].append(make_link(
+            target=t, relation="tagged_with", kind="tag", metric=f"matched_news_count_by_{kind}_tag",
+            value=None, n=int(r.get("n") or 0), as_of=r.get("last_at"),
+            source_table="external_context.news_events", extra={"tag_basis": TAG_BASIS[kind]},
         ))
     return out

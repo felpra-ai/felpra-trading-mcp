@@ -6,6 +6,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-10
+
+Resync with the hosted server as deployed on 2026-11-10 (OneQAZ monorepo `15c8675a`). **Breaking**: the
+tool list now depends on the caller's plan, and 15 tool names were folded into parameters.
+
+### Changed — plans (announced 2026-11-03 in the [Terms](https://oneqaz.com/terms), effective 2026-11-10)
+- `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` are filtered by the caller's
+  plan: **21 free** (13 core + 8 verification) / **32 Pro** / **36 internal**; resources 29 / 30 / 33. The
+  `market://meta/discovery` catalog, `search` / `fetch`, `market://meta/tool-chains` and `_next_actions`
+  never point at something the caller cannot call. Verification evidence stays free.
+- A call above the caller's plan returns `tier_blocked_pro` / `tier_blocked_internal` with an upgrade hint;
+  an unregistered name gets "Unknown tool". Anything not in the plan table defaults to `internal`.
+- Free plan views: `get_trade_history` publishes closed trades 24 hours after the close
+  (`_meta.applied_limits`); `market://{market_id}/status` and `market://all/summary` omit the paper-position
+  summary and the last-24-hour trade block; `get_system_card` adds what Pro includes.
+- `_value_signals.what_pro_unlocks` describes what Pro adds (it used to say "same tools, higher volume").
+- Self-host: localhost and stdio callers are `internal`; other HTTP callers without a recognized key are `free`.
+  `MCP_TRUSTED_IP_PREFIXES` now also grants `internal`.
+
+### Changed — tools folded into parameters (old names keep answering, unlisted, with `_meta.deprecated`)
+- `get_positions(pnl=…)`, `get_trade_history(outcome=…)`, `get_decisions(track=…)` (new),
+  `get_feature_governance(view=…)` (new), `get_prediction_accuracy(granularity="monthly")`,
+  `explain_decision(include=[…])`, `get_structure_calibration(include_history=…, days=…)`; the `*_tool`
+  correlation tools lose the suffix. Defaults keep the previous behavior. See README "Renamed tools".
+
+### Added
+- `reliability` block on signal items (score bucket's measured 24-hour hit rate vs. a majority-class
+  baseline, Wilson CI, capped to `near_baseline` while the market cell is not proven) and
+  `structure_reliability` on sector predictions.
+- Modules synced since 0.5.1, including the response compliance conversion, common `meta`, the 32 KB
+  payload budget and `get_system_card`.
+- Runtime data files `asset_classes.json` (assets excluded from score rankings, such as fiat stablecoins) and
+  `quality_gate.json` (information-quality thresholds) are synced and shipped as package data;
+  `scripts/sync_from_monorepo.py` now mirrors them.
+
+### Removed from public responses
+- `market://health` no longer returns the server's `project_root`; `market://global/categories` items no
+  longer carry `exists` (a legacy backup-file flag); `market://meta/pg-pool` is operator-only.
+- Synthesized GLOBAL rows (median of strategies — `trades_count` there counts strategies) are withheld from
+  the public strategy leaderboard.
+
+### Dependencies
+- `fastmcp>=4.0.11,<5` (was `>=2.14,!=3.*,<5`): the plan filter and the response conversion are FastMCP 4
+  middleware; on FastMCP 2.x they do not load and every tool would be listed to every caller.
+
 ## [0.5.1] - 2026-10-27
 
 ### Security

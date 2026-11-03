@@ -32,6 +32,7 @@ from oneqaz_trading_mcp.resources.resource_response import (
     mcp_error,
     MCPErrorCode,
     MCPErrorAction,
+    wrap_flat,
     wrap_with_ai_summary,
 )
 
@@ -65,17 +66,93 @@ def _ai_summary_status(data: dict) -> str:
     return f"{market_id} 시장: 레짐={regime}, {pos_txt}, 승률 {win_rate_txt}, 24h {trades_txt}."
 
 
+# [2026-11-02 노출 표면 3-3] 무료 응답에서 빼는 블록 — 실시간 가상 포지션 요약·24시간 거래(pro 표면).
+#   레짐·성과 요약은 남긴다. 내부(대시보드·LLM)·pro 는 종전 그대로 받는다(_tier_view — mcps/tier_middleware.py).
+_STATUS_PRO_KEYS = ("positions_summary", "recent_24h")
+_STATUS_FREE_LIMIT = {
+    "rule": "free_plan_view",
+    "removed": list(_STATUS_PRO_KEYS),
+    "note": "live paper positions and the last-24h trade block are part of the Pro plan; regime and "
+            "performance summaries are kept",
+}
+
+
+def _ai_summary_status_free(data: dict) -> str:
+    regime = data.get("market_regime", "unknown")
+    perf = data.get("performance", {})
+    win_rate = perf.get("win_rate") if not _block_missing(perf) else None
+    win_rate_txt = f"{win_rate:.1f}%" if isinstance(win_rate, (int, float)) else "N/A"
+    return (f"{data.get('market_id', '')} 시장: 레짐={regime}, 승률 {win_rate_txt} "
+            f"(보유 포지션·24시간 거래 요약은 Pro 플랜).")
+
+
+def _user_summary_status_free(data: dict) -> str:
+    market_id = data.get("market_id", "")
+    market_label = {"crypto": "암호화폐", "kr_stock": "한국 주식", "us_stock": "미국 주식"}.get(market_id, market_id)
+    return f"{market_label} 시장의 레짐은 {data.get('market_regime', 'unknown')}입니다(보유 포지션 현황은 Pro 플랜)."
+
+
+def _status_free_view(result: Dict[str, Any], market_id: str) -> Dict[str, Any]:
+    """_load_market_status 결과의 무료 보기 덮어쓰기 — 포지션·24h 블록 제거, 요약·설명 계약도 그 수치 없이 다시."""
+    free = {k: v for k, v in result.items() if k not in _STATUS_PRO_KEYS and k != "_contract"}
+    free_text = _generate_market_status_text(market_id, free, include_book=False)
+    free_expl = build_resource_explanation(
+        market=market_id,
+        entity_type="market",
+        explanation_type="mcp_market_status",
+        as_of_time=result.get("timestamp"),
+        headline=f"{market_id} market status snapshot",
+        why_text=free_text,
+        bullet_points=[
+            f"market_regime={result.get('market_regime', 'Unknown')}",
+            f"win_rate={result.get('performance', {}).get('win_rate')}",
+        ],
+        market_context_refs={
+            "market_regime": result.get("market_regime", "Unknown"),
+            "performance": result.get("performance", {}),
+        },
+        note="derived from market status MCP resource (free plan view)",
+    )
+    free_contracted = with_explanation_contract(dict(free, _llm_summary=free_text),
+                                                resource_type="market_status", explanation=free_expl)
+    view: Dict[str, Any] = {k: None for k in _STATUS_PRO_KEYS}
+    view["_llm_summary"] = free_text
+    if "_contract" in free_contracted:
+        view["_contract"] = free_contracted["_contract"]
+    return view
+
+
 def _user_summary_status(data: dict) -> str:
     """인간 사용자에게 보여줄 1줄 (jargon-free, 한국어)."""
     market_id = data.get("market_id", "")
     market_label = {"crypto": "암호화폐", "kr_stock": "한국 주식", "us_stock": "미국 주식"}.get(market_id, market_id)
     pos = data.get("positions_summary", {})
+    # [2026-10-18 첫접촉] 실패 블록({"unavailable": True})을 '포지션 없음' 으로 말하지 않는다 — AI 요약과 같은 규칙.
+    if _block_missing(pos):
+        return f"{market_label} 시장의 포지션 현황을 지금 읽지 못했습니다(N/A)."
     total = pos.get("total", 0)
     profitable = pos.get("profitable", 0)
     if total == 0:
         return f"{market_label} 시장에 현재 진행 중인 포지션이 없습니다."
     win_pct = round(profitable / total * 100) if total else 0
     return f"{market_label} 시장에서 현재 {total}개 종목을 가상 운용 중이며, 그 중 {profitable}개({win_pct}%)가 이익 상태입니다."
+
+def _ai_summary_positions_snapshot(data: dict) -> str:
+    rows = data.get("positions") or []
+    n = data.get("count", len(rows))
+    return f"{data.get('market_id', '')} 시뮬레이션 포지션 스냅샷 {n}개(수익률순, 최대 10개 표시)."
+
+
+def _ai_summary_all_markets(data: dict) -> str:
+    parts = []
+    for mid, st in (data.get("markets") or {}).items():
+        ps = (st or {}).get("positions_summary", {}) if isinstance(st, dict) else {}
+        if not isinstance(st, dict) or st.get("error") or _block_missing(ps):
+            parts.append(f"{mid} N/A")
+        else:
+            parts.append(f"{mid} 포지션 {ps.get('total', 0)}개(레짐 {st.get('market_regime', '?')})")
+    return "3개 시장 시뮬레이션 현황: " + (", ".join(parts) if parts else "데이터 없음") + "."
+
 
 # ---------------------------------------------------------------------------
 # 데이터 로더 함수
@@ -200,7 +277,7 @@ def _load_market_status(market_id: str) -> Dict[str, Any]:
                         "unavailable": True,
                         "reason": (
                             "virtual_performance_stats has no rows (its writer has no callers); "
-                            "use analyze_trades / get_trade_history for closed-trade statistics."
+                            "use get_trade_history for closed-trade statistics."
                         ),
                     }
             except Exception as e:
@@ -252,11 +329,14 @@ def _load_market_status(market_id: str) -> Dict[str, Any]:
                 },
                 note="derived from market status MCP resource",
             )
-            return with_explanation_contract(
+            contracted = with_explanation_contract(
                 result,
                 resource_type="market_status",
                 explanation=explanation,
             )
+            # [2026-11-02 노출 표면 3-3] pro 미만 호출자 보기 — all/summary 의 시장별 블록에도 같이 실린다
+            contracted["_tier_view"] = {"pro": _status_free_view(contracted, market_id)}
+            return contracted
 
     except Exception as e:
         logger.error(f"Failed to load market status for {market_id}: {e}")
@@ -266,8 +346,11 @@ def _load_market_status(market_id: str) -> Dict[str, Any]:
             market_id=market_id,
         )
 
-def _generate_market_status_text(market_id: str, data: Dict[str, Any]) -> str:
-    """LLM이 이해하기 쉬운 시장 상태 요약 텍스트"""
+def _generate_market_status_text(market_id: str, data: Dict[str, Any], include_book: bool = True) -> str:
+    """LLM이 이해하기 쉬운 시장 상태 요약 텍스트
+
+    include_book=False: [2026-11-02] 포지션·24시간 거래 줄을 뺀다(무료 보기 — 'N/A' 로 쓰면 수집 중으로 오독).
+    """
     try:
         lines = [f"[{market_id.upper()} 시장 상태]"]
 
@@ -278,7 +361,9 @@ def _generate_market_status_text(market_id: str, data: Dict[str, Any]) -> str:
         # [2026-10-05 D12] 실패 블록({"unavailable": True})은 0 이 아니라 N/A 로 적는다.
         # 포지션 요약
         pos = data.get("positions_summary", {})
-        if _block_missing(pos):
+        if not include_book:
+            pass
+        elif _block_missing(pos):
             lines.append("- 보유 포지션: N/A (데이터 수집 중)")
         else:
             total = pos.get("total", 0)
@@ -300,7 +385,9 @@ def _generate_market_status_text(market_id: str, data: Dict[str, Any]) -> str:
 
         # 24시간
         recent = data.get("recent_24h", {})
-        if _block_missing(recent):
+        if not include_book:
+            pass
+        elif _block_missing(recent):
             lines.append("- 최근 24시간: N/A (데이터 수집 중)")
         else:
             trades = recent.get("trades", 0)
@@ -404,7 +491,7 @@ def register_market_status_resources(mcp, cache):
         [역할] 특정 시장의 현재 상태(레짐, 포지션 요약, 성과, 24h 거래).
         [호출 시점] 특정 시장 현황 빠르게 파악 시.
         [선행 조건] 없음 (시장별 최상위).
-        [후속 추천] get_positions(market_id), market://{market_id}/signals/summary.
+        [후속 단계] market://{market_id}/signals/summary.
         [주의] TTL=60초. market_id=crypto,kr_stock,us_stock.
         [출력 스키마] ai_summary 래핑. full_data: market_id(str), market_regime(str), positions_summary{total,profitable,losing,avg_pnl,max_pnl,min_pnl}, performance{total_trades,winning_trades,win_rate,total_profit_pct}, recent_24h{trades,wins,avg_pnl}, _contract{...}, _llm_summary(str).
 
@@ -420,6 +507,14 @@ def register_market_status_resources(mcp, cache):
         data = await asyncio.to_thread(_load_market_status, market_id)
         if not data.get("error"):
             data = wrap_with_ai_summary(data, "market_status", _ai_summary_status, _user_summary_status)
+            # [2026-11-02 노출 표면 3-3] 무료 보기 — 요약 문장도 포지션 수치 없이, 바꾼 것은 _meta.applied_limits
+            _ai_free = _ai_summary_status_free(data.get("full_data") or {})
+            data["_tier_view"] = {"pro": {
+                "ai_summary": _ai_free,
+                "_llm_summary": _ai_free,
+                "summary_for_user": _user_summary_status_free(data.get("full_data") or {}),
+                "_meta": {"applied_limits": [_STATUS_FREE_LIMIT]},
+            }}
         cache.set(cache_key, data)
         return to_resource_text(data)
 
@@ -431,6 +526,8 @@ def register_market_status_resources(mcp, cache):
             return to_resource_text(cached)
 
         data = await asyncio.to_thread(_load_positions_snapshot, market_id)
+        # [2026-10-18 첫접촉 §2-5] 금지항목 5 envelope — 대시보드가 최상위 positions 를 읽으므로 평면.
+        data = wrap_flat(data, "positions_snapshot", _ai_summary_positions_snapshot)
         cache.set(cache_key, data)
         return to_resource_text(data)
 
@@ -439,8 +536,8 @@ def register_market_status_resources(mcp, cache):
         """
         [역할] 시장의 현재 포지션을 수익률순 스냅샷.
         [호출 시점] 보유 포지션 전체 현황 확인 시.
-        [선행 조건] market://{market_id}/status 권장.
-        [후속 추천] get_position_detail, get_strategy_distribution.
+        [선행 조건] market://{market_id}/status 을(를) 먼저 보면 좋다(선택).
+        [후속 단계] get_position_detail, get_strategy_distribution.
         [주의] TTL=60초. 최대 10개.
         [출력 스키마] _contract 포함. market_id(str), positions[{symbol,entry_price,current_price,profit_loss_pct,holding_time_str,ai_score,ai_reason,current_strategy}], count(int), _llm_summary(str).
 
@@ -462,7 +559,7 @@ def register_market_status_resources(mcp, cache):
         [역할] crypto+kr_stock+us_stock 3개 시장 상태를 한번에 반환.
         [호출 시점] 전체 포트폴리오 개요 시 가장 먼저 호출.
         [선행 조건] 없음.
-        [후속 추천] market://{market_id}/status, market://unified/cross-market.
+        [후속 단계] market://{market_id}/status, market://unified/cross-market.
         [주의] TTL=60초. 3개 시장 순차 조회.
         [출력 스키마] timestamp(str), markets{market_id→{market_regime,positions_summary{total,profitable,avg_pnl},performance{win_rate,total_profit_pct},recent_24h{trades,wins,avg_pnl}}}, _llm_summary(str).
         """
@@ -478,21 +575,37 @@ def register_market_status_resources(mcp, cache):
         }
 
         summary_lines = ["[전체 시장 요약]"]
+        free_lines = ["[전체 시장 요약]"]  # [2026-11-02 노출 표면 3-3] 무료 보기 — 포지션 수치 없이
 
         for market_id in markets:
             status = await asyncio.to_thread(_load_market_status, market_id)
             result["markets"][market_id] = status
+            free_lines.append(f"- {market_id}: {status.get('market_regime', '?')}" if not status.get("error")
+                              else f"- {market_id}: 데이터 없음")
 
-            # 요약 텍스트
-            if not status.get("error"):
+            # 요약 텍스트 — [2026-10-18] 실패 블록은 0 으로 지어내지 않는다(avg_pnl None 이면 포맷 예외였다)
+            ps = status.get("positions_summary", {})
+            if not status.get("error") and not _block_missing(ps):
                 regime = status.get("market_regime", "?")
-                pos_count = status.get("positions_summary", {}).get("total", 0)
-                avg_pnl = status.get("positions_summary", {}).get("avg_pnl", 0)
-                summary_lines.append(f"- {market_id}: {regime}, 포지션 {pos_count}개, 평균 {avg_pnl:+.2f}%")
+                pos_count = ps.get("total", 0)
+                avg_pnl = ps.get("avg_pnl")
+                avg_txt = f"평균 {avg_pnl:+.2f}%" if isinstance(avg_pnl, (int, float)) else "평균 N/A"
+                summary_lines.append(f"- {market_id}: {regime}, 포지션 {pos_count}개, {avg_txt}")
             else:
                 summary_lines.append(f"- {market_id}: 데이터 없음")
 
         result["_llm_summary"] = "\n".join(summary_lines)
+        # [2026-10-18 첫접촉 §2-5] 금지항목 5 envelope — 대시보드가 최상위 markets 를 읽으므로 평면.
+        result = wrap_flat(result, "all_markets_summary", _ai_summary_all_markets)
+        _free_ai = "3개 시장 레짐: " + ", ".join(
+            f"{mid} {(st or {}).get('market_regime', '?')}" for mid, st in result["markets"].items()
+        ) + " (보유 포지션 요약은 Pro 플랜)."
+        result["_tier_view"] = {"pro": {
+            "_llm_summary": "\n".join(free_lines),
+            "ai_summary": _free_ai,
+            "summary_for_user": _free_ai,
+            "_meta": {"applied_limits": [_STATUS_FREE_LIMIT]},
+        }}
 
         cache.set(cache_key, result)
         return to_resource_text(result)

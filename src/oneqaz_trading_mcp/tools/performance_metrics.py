@@ -335,7 +335,7 @@ def _user_summary(data: dict) -> str:
 def register_performance_metrics_tools(mcp, cache):
     """성과 지표 Tool 등록"""
 
-    @mcp.tool(title='Performance Metrics', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Performance Metrics', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_performance_metrics(
         market: Annotated[str, Field(
             description="coin | kr | us | all (aliases crypto/kr_stock/us_stock accepted). 'all' = fixed 1/3 allocation across the three books."
@@ -361,7 +361,7 @@ def register_performance_metrics_tools(mcp, cache):
             "샤프 비율 보여줘", "monthly returns table?", "트랙레코드 지표", "에쿼티 커브 데이터".
         When to call: track-record verification, blog figure cross-checks, risk review.
         Prerequisites: none.
-        Next steps: get_trade_history for the underlying trades, analyze_trades for breakdowns.
+        Next steps: get_trade_history for the underlying trades.
         Caveats: paper-trading data under a SYNTHETIC fixed-book capital model
             (400 slots, anchor 2026-06-16 — see capital_model in the response).
             account_type is REQUIRED; 'live' returns an explicit no-data error until

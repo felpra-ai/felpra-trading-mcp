@@ -75,12 +75,15 @@ def mark_unverified(
     response: Dict[str, Any],
     note: str = NEWS_LEAD_VERIFICATION_NOTE,
 ) -> Dict[str, Any]:
-    """응답 최상위에 verification_status / verification_note 를 박는다.
+    """응답 최상위 키로 verification_status / verification_note 를 붙인다.
 
-    envelope(wrap_tool_response) 이후에 호출해서 full_data 안이 아니라
-    최상위에 오도록 한다 — 첫 줄만 읽는 AI 가 놓치지 않게.
+    envelope(wrap_tool_response) 이후에 호출해서 full_data 안이 아니라 최상위 키가 되게 한다.
+    ⚠️ 위치는 '최상위' 이지 '맨 앞' 이 아니다 — dict 에 새 키를 더하는 것이라 직렬화 순서상
+    envelope 의 **끝**(_next_actions 등 뒤)에 붙는다(2026-10-18 정정: 구 docstring "첫 줄만 읽는 AI 가
+    놓치지 않게" 는 실제 순서와 달랐다 — diag_mcp_entity_context_phase0 결함 표 #14). 앞에 둬야 하면 envelope 조립 쪽에서
+    순서를 정할 것.
 
-    에러 응답에도 동일하게 박는다 (상태 없음이 '검증됨' 으로 오독되지 않도록).
+    에러 응답에도 동일하게 붙인다 (상태 없음이 '검증됨' 으로 오독되지 않도록).
     """
     if not isinstance(response, dict):
         return response

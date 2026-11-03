@@ -229,9 +229,12 @@ def find_candidates(market: str, raw: str, symbol: str) -> List[Dict[str, Any]]:
             "name": name,
             "note": (
                 f"{symbol}{f' ({name})' if name else ''} is tracked in the {mkt} market-structure "
-                "ETF/index basket, not as a per-symbol research signal."
+                "ETF/index basket, not as a per-symbol signal."
             ),
-            "call": f"fetch(id='resource:market://{mkt}/structure')",
+            # [2026-10-18 카나리 후속 R4] 종전 안내는 시장 구조 전체(us_stock/structure 약 64KB)였다. 엔티티 tool 은
+            #   바스켓 전용 심볼을 coverage=basket_only 로 풀고 소속 그룹을 upstream 에 싣는다(엔티티 req §6.6).
+            "call": f"get_symbol_context(symbol='{symbol}', market_id='{mkt}')",
+            "alt_call": f"fetch(id='resource:market://{mkt}/structure')",
         })
     return cands[:6]
 

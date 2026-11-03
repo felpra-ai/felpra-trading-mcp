@@ -458,6 +458,12 @@ def register_health_routes(mcp) -> None:
         query = f"?lang={lang}" if lang in ("en", "ko") else ""
         return RedirectResponse(f"https://oneqaz.com/{query}#connect", status_code=302)
 
+    # [2026-10-18 req_mcp_onboarding 6.3] 에이전트는 방문한 원점의 /llms.txt 를 찾는다 — api.oneqaz.com 은 404 였다.
+    # 사본을 두지 않고 정본(oneqaz.com/llms.txt — scripts/public_copy/render_llms.py 생성물)으로 보낸다(원본 1개).
+    @mcp.custom_route("/llms.txt", methods=["GET", "HEAD"])
+    async def _mcp_llms_txt(request: Request) -> Response:
+        return RedirectResponse("https://oneqaz.com/llms.txt", status_code=302)
+
     @mcp.custom_route("/health", methods=["GET", "OPTIONS"])
     async def _mcp_health(request: Request) -> Response:
         if request.method == "OPTIONS":
@@ -647,7 +653,7 @@ _PRIVACY_HTML = """<!DOCTYPE html>
   --border:#3a3a4a;--hover:rgba(255,255,255,0.02);
   --font:'Outfit','Noto Sans KR',sans-serif;
   --scrollbar-thumb:rgba(255,255,255,0.1);
-  --nav-bg:rgba(28,28,36,0.9);
+  --nav-bg:rgb(28,28,36);
 }
 [data-theme="light"]{
   --bg:#e8e4de;--panel-bg:#f2efe9;--card-bg:#ece9e3;
@@ -655,9 +661,9 @@ _PRIVACY_HTML = """<!DOCTYPE html>
   --amber:#9e7520;--green:#2d7a3a;--red:#b03225;--blue:#4272a0;--gold:#8c6a38;
   --border:#cdc7bc;--hover:rgba(0,0,0,0.03);
   --scrollbar-thumb:rgba(0,0,0,0.15);
-  --nav-bg:rgba(242,239,233,0.9);
+  --nav-bg:rgb(242,239,233);
 }
-html{scroll-behavior:smooth;font-size:16px}
+html{scroll-behavior:smooth;font-size:16px;background:var(--bg)}
 body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.6;overflow-x:hidden}
 ::selection{background:var(--amber);color:var(--bg)}
 body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(0,0,0,0.06) 2px,rgba(0,0,0,0.06) 4px);transition:opacity .4s}
@@ -724,7 +730,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
    No backslashes, no triple quotes: the api.oneqaz.com copies live inside Python strings. */
 [data-lang="en"] [data-l="ko"],[data-lang="ko"] [data-l="en"]{display:none !important}
 [id]{scroll-margin-top:72px}
-.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s}
+.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s,transform .25s ease}
 .oqz-header.scrolled,.oqz-header.open{background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
 .oqz-brand{display:inline-flex;align-items:center;gap:10px;min-height:44px;padding-right:8px;color:var(--amber);text-decoration:none;font-family:var(--font);font-size:13px;font-weight:600;letter-spacing:3px;text-transform:uppercase}
 .oqz-brand img{width:26px;height:28px;filter:drop-shadow(0 0 6px rgba(212,168,83,0.3))}
@@ -751,6 +757,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 .oqz-header a:focus-visible,.oqz-header button:focus-visible,.oqz-footer a:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 @media (max-width:860px){
   .oqz-header{padding:6px 12px;background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
+  .oqz-header.oqz-hidden{transform:translateY(-100%);box-shadow:none}
+  .oqz-nav-hidden .progress-bar{transform:translateY(-100%)}
   .oqz-menu-btn{display:inline-flex}
   .oqz-menu{display:none;position:absolute;top:100%;left:0;right:0;flex-direction:column;align-items:stretch;gap:0;max-height:calc(100vh - 56px);overflow-y:auto;padding:4px 16px 20px;background:var(--bg);border-bottom:1px solid var(--border);box-shadow:0 12px 24px rgba(0,0,0,0.25)}
   .oqz-header.open .oqz-menu{display:flex}
@@ -772,6 +780,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   .oqz-footer-grid{grid-template-columns:repeat(2,1fr);gap:20px 16px}
   .oqz-footer li a{min-height:44px}
 }
+.progress-bar{transition:transform .25s ease}
+@media (prefers-reduced-motion:reduce){.oqz-header,.progress-bar{transition:none}}
 /* /oqz:chrome-css */
 </style>
 <script>
@@ -827,7 +837,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   <div class="section-label">Legal</div>
   <h1 class="section-title">Privacy Policy</h1>
   <p class="section-desc">OneQAZ Trading Intelligence — MCP Server, API &amp; Website</p>
-  <div class="doc-meta">Last updated 2026-10-16 · Effective 2026-10-16</div>
+  <div class="doc-meta">Last updated 2026-10-19 · Effective 2026-10-19</div>
 
   <div class="toc">
     <a href="#en-purpose">Purpose</a><a href="#en-items">Items</a><a href="#en-retention">Retention</a>
@@ -837,14 +847,15 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
     <a href="#en-na">Not applicable</a><a href="#en-changes">Changes</a>
   </div>
 
-  <p class="lead">OneQAZ ("we") provides a research-information service that exposes live market intelligence (crypto,
+  <p class="lead">OneQAZ ("we") provides a market-information service that exposes live market intelligence (crypto,
   Korean stocks, US stocks) to AI clients over the Model Context Protocol (MCP) and an HTTP API. This policy explains how
   we process personal information when you (or an AI client acting on your behalf) use <code>api.oneqaz.com</code>, and
   when you visit <code>oneqaz.com</code>. It is written to meet Korea's Personal Information Protection Act (PIPA) and to
   inform users elsewhere, including in the EU/EEA and the UK. Our own servers are located in the Republic of Korea.</p>
 
-  <div class="note"><strong>Not investment advice.</strong> OneQAZ outputs are paper-trading research signals, not
-  recommendations to buy or sell. We do not execute trades, hold funds, or accept financial transactions.</div>
+  <div class="note"><strong>Not investment advice.</strong> OneQAZ provides market information computed from live market
+  prices; the trades, positions and P&amp;L it shows are paper trading. It does not make buy or sell recommendations.
+  We do not execute trades, hold funds, or accept financial transactions.</div>
 
   <div class="policy">
     <section id="en-purpose">
@@ -1076,7 +1087,9 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 
     <section id="en-changes">
       <h2><span class="num">14</span>Changes</h2>
-      <p>This policy takes effect on 2026-10-16. Change on 2026-10-16: added the connection-URL referral label
+      <p>This policy takes effect on 2026-10-19. Change on 2026-10-19: clarified the service description — market information
+      computed from live market prices, with only trades, positions and P&amp;L being paper trading (no change to how
+      personal information is processed). Change on 2026-10-16: added the connection-URL referral label
       (<code>ref</code>, fixed list) to MCP client &amp; protocol metadata — section 02. Change on 2026-10-14: an AI app can be connected on the free plan without an
       API key (Connect free); such accounts are linked to no key or personal details and are deleted automatically once no
       connection remains — sections 01–04 and 09. Change on 2026-10-08: added optional account connection for AI apps (OAuth)
@@ -1095,7 +1108,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   <div class="section-label">법적 고지</div>
   <h1 class="section-title">개인정보 처리방침</h1>
   <p class="section-desc">OneQAZ 트레이딩 인텔리전스 — MCP 서버, API 및 웹사이트</p>
-  <div class="doc-meta">최종 수정 2026-10-16 · 시행 2026-10-16</div>
+  <div class="doc-meta">최종 수정 2026-10-19 · 시행 2026-10-19</div>
 
   <div class="toc">
     <a href="#ko-purpose">처리 목적</a><a href="#ko-items">처리 항목</a><a href="#ko-retention">보유 기간</a>
@@ -1106,12 +1119,13 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   </div>
 
   <p class="lead">OneQAZ(이하 "OneQAZ")는 Model Context Protocol(MCP)과 HTTP API를 통해 AI 클라이언트에게 라이브 시장 정보
-  (암호화폐·국내주식·미국주식)를 제공하는 리서치 정보 서비스입니다. 본 방침은 이용자(또는 이용자를 대신하는 AI 클라이언트)가
+  (암호화폐·국내주식·미국주식)를 제공하는 시장 정보 서비스입니다. 본 방침은 이용자(또는 이용자를 대신하는 AI 클라이언트)가
   <code>api.oneqaz.com</code>을 이용하거나 <code>oneqaz.com</code>을 방문할 때 개인정보를 어떻게 처리하는지 설명하며,
   「개인정보 보호법」에 따라 작성되었습니다. OneQAZ의 자체 서버는 대한민국에 있습니다.</p>
 
-  <div class="note"><strong>투자 권유가 아닙니다.</strong> OneQAZ의 결과물은 페이퍼 트레이딩 기반 리서치 신호이며, 매수·매도를
-  권유하지 않습니다. OneQAZ는 매매를 실행하거나 자금을 보관하거나 금융 거래를 받지 않습니다.</div>
+  <div class="note"><strong>투자 권유가 아닙니다.</strong> OneQAZ는 실시간 시세로 계산한 시장 정보를 제공하며, OneQAZ가 보여 주는
+  매매 내역·포지션·손익은 가상매매(페이퍼 트레이딩) 결과입니다. 매수·매도를 권유하지 않으며, 매매를 실행하거나 자금을
+  보관하거나 금융 거래를 받지 않습니다.</div>
 
   <div class="policy">
     <section id="ko-purpose">
@@ -1308,7 +1322,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 
     <section id="ko-changes">
       <h2><span class="num">14</span>개인정보 처리방침의 변경</h2>
-      <p>본 방침은 2026년 10월 16일부터 시행합니다. 2026-10-16 변경: MCP 클라이언트·프로토콜 메타데이터에 연결 URL 유입 표시
+      <p>본 방침은 2026년 10월 19일부터 시행합니다. 2026-10-19 변경: 서비스 설명 정정 — 실시간 시세로 계산한 시장 정보이며 매매 내역·
+      포지션·손익만 가상매매(개인정보 처리 방식은 바뀌지 않음). 2026-10-16 변경: MCP 클라이언트·프로토콜 메타데이터에 연결 URL 유입 표시
       (<code>ref</code>, 고정 목록) 추가 — 02절. 2026-10-14 변경: API 키 없이 무료 플랜으로 AI 앱을 연결하는 방법('무료로 연결') 추가 —
       이 계정은 어떤 키나 이용자 정보와도 연결되지 않으며 연결이 남지 않으면 자동 삭제 — 01~04·09절.
       2026-10-08 변경: AI 앱 계정 연결(OAuth, 선택) 추가 — 01~04·06~09·12절.
@@ -1364,7 +1379,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
       </ul>
     </div>
   </div>
-  <p class="oqz-footer-disc"><span data-l="en">Research information only — not investment advice. OneQAZ outputs are paper-trading research signals (simulated fills, no fees or taxes); past simulated performance does not predict future real-money returns.</span><span data-l="ko">연구용 정보이며 투자 자문이 아닙니다. OneQAZ의 산출물은 가상매매 기반 연구 시그널(시뮬레이션 체결, 수수료·세금 미반영)이며, 과거 시뮬레이션 성과는 미래의 실계좌 수익을 보장하지 않습니다.</span></p>
+  <p class="oqz-footer-disc"><span data-l="en">Public beta · Computed from live market prices and recalculated every 5–15 minutes. Not investment advice or a recommendation to buy or sell. Past hit rates and results do not guarantee future outcomes.</span><span data-l="ko">공개 베타 · 실시간 시세로 5~15분마다 다시 계산합니다. 투자 자문이 아니며 매수·매도를 권유하지 않습니다. 과거 적중률과 성과는 미래 결과를 보장하지 않습니다.</span></p>
   <p class="oqz-footer-copy">&copy; 2026 OneQAZ. All rights reserved.</p>
 </footer>
 <!-- /oqz:chrome-footer -->
@@ -1382,12 +1397,14 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 
   function setOpen(open) {
     header.classList.toggle('open', open);
+    if (open) setHidden(false);
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
   btn.addEventListener('click', function (e) { e.stopPropagation(); setOpen(!header.classList.contains('open')); });
   doc.addEventListener('click', function (e) { if (!header.contains(e.target)) setOpen(false); });
   doc.addEventListener('keydown', function (e) { if (e.key === 'Escape') setOpen(false); });
-  window.addEventListener('resize', function () { if (window.innerWidth > 860) setOpen(false); });
+  window.addEventListener('resize', function () { if (window.innerWidth > 860) { setOpen(false); setHidden(false); } });
+  header.addEventListener('focusin', function () { setHidden(false); });
   header.querySelector('.oqz-menu').addEventListener('click', function (e) {
     if (e.target.closest && e.target.closest('a')) setOpen(false);
   });
@@ -1465,7 +1482,21 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
     });
   }
 
-  function onScroll() { header.classList.toggle('scrolled', (window.pageYOffset || root.scrollTop) > 12); }
+  // Phone widths: scrolling down slides the header away, scrolling up brings it back. Near the top,
+  // with the menu open, or with focus inside the header it always stays. iOS bounce past the end is ignored.
+  // The scroll progress bar (top edge) hides and returns together with the header.
+  function setHidden(h) { header.classList.toggle('oqz-hidden', h); root.classList.toggle('oqz-nav-hidden', h); }
+  var lastY = 0;
+  function onScroll() {
+    var y = Math.min(window.pageYOffset || root.scrollTop, root.scrollHeight - window.innerHeight);
+    header.classList.toggle('scrolled', y > 12);
+    if (y < 120 || window.innerWidth > 860 || header.classList.contains('open') || header.contains(doc.activeElement)) {
+      setHidden(false); lastY = y; return;
+    }
+    if (Math.abs(y - lastY) < 8) return;
+    setHidden(y > lastY);
+    lastY = y;
+  }
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 })();
@@ -1516,7 +1547,7 @@ _PRICING_HTML = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pricing &amp; limits — OneQAZ</title>
-<meta name="description" content="OneQAZ remote MCP server pricing and rate limits: free tier with no API key (1,500 calls/day), Pro tier 50,000 calls/day. Identical tools on both tiers. 요금 및 호출 한도.">
+<meta name="description" content="OneQAZ remote MCP server pricing and rate limits: free tier with no API key (1,500 calls/day), Pro tier 50,000 calls/day. Verification tools are free on both tiers; Pro adds positions, decision logs, real-time trades, bulk export and correlation maps. 요금 및 호출 한도.">
 <meta name="robots" content="index,follow">
 <link rel="canonical" href="https://api.oneqaz.com/pricing">
 <link rel="icon" href="https://oneqaz.com/images/opt/favicon-64.png" type="image/png">
@@ -1539,7 +1570,7 @@ _PRICING_HTML = """<!DOCTYPE html>
   --border:#3a3a4a;--hover:rgba(255,255,255,0.02);
   --font:'Outfit','Noto Sans KR',sans-serif;
   --scrollbar-thumb:rgba(255,255,255,0.1);
-  --nav-bg:rgba(28,28,36,0.9);
+  --nav-bg:rgb(28,28,36);
 }
 [data-theme="light"]{
   --bg:#e8e4de;--panel-bg:#f2efe9;--card-bg:#ece9e3;
@@ -1547,9 +1578,9 @@ _PRICING_HTML = """<!DOCTYPE html>
   --amber:#9e7520;--green:#2d7a3a;--red:#b03225;--blue:#4272a0;--gold:#8c6a38;
   --border:#cdc7bc;--hover:rgba(0,0,0,0.03);
   --scrollbar-thumb:rgba(0,0,0,0.15);
-  --nav-bg:rgba(242,239,233,0.9);
+  --nav-bg:rgb(242,239,233);
 }
-html{scroll-behavior:smooth;font-size:16px}
+html{scroll-behavior:smooth;font-size:16px;background:var(--bg)}
 body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.6;overflow-x:hidden}
 ::selection{background:var(--amber);color:var(--bg)}
 body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(0,0,0,0.06) 2px,rgba(0,0,0,0.06) 4px);transition:opacity .4s}
@@ -1627,7 +1658,7 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
    No backslashes, no triple quotes: the api.oneqaz.com copies live inside Python strings. */
 [data-lang="en"] [data-l="ko"],[data-lang="ko"] [data-l="en"]{display:none !important}
 [id]{scroll-margin-top:72px}
-.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s}
+.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s,transform .25s ease}
 .oqz-header.scrolled,.oqz-header.open{background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
 .oqz-brand{display:inline-flex;align-items:center;gap:10px;min-height:44px;padding-right:8px;color:var(--amber);text-decoration:none;font-family:var(--font);font-size:13px;font-weight:600;letter-spacing:3px;text-transform:uppercase}
 .oqz-brand img{width:26px;height:28px;filter:drop-shadow(0 0 6px rgba(212,168,83,0.3))}
@@ -1654,6 +1685,8 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
 .oqz-header a:focus-visible,.oqz-header button:focus-visible,.oqz-footer a:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 @media (max-width:860px){
   .oqz-header{padding:6px 12px;background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
+  .oqz-header.oqz-hidden{transform:translateY(-100%);box-shadow:none}
+  .oqz-nav-hidden .progress-bar{transform:translateY(-100%)}
   .oqz-menu-btn{display:inline-flex}
   .oqz-menu{display:none;position:absolute;top:100%;left:0;right:0;flex-direction:column;align-items:stretch;gap:0;max-height:calc(100vh - 56px);overflow-y:auto;padding:4px 16px 20px;background:var(--bg);border-bottom:1px solid var(--border);box-shadow:0 12px 24px rgba(0,0,0,0.25)}
   .oqz-header.open .oqz-menu{display:flex}
@@ -1675,6 +1708,8 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
   .oqz-footer-grid{grid-template-columns:repeat(2,1fr);gap:20px 16px}
   .oqz-footer li a{min-height:44px}
 }
+.progress-bar{transition:transform .25s ease}
+@media (prefers-reduced-motion:reduce){.oqz-header,.progress-bar{transition:none}}
 /* /oqz:chrome-css */
 </style>
 <script>
@@ -1729,7 +1764,8 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
   <div class="section-label">Connect</div>
   <h1 class="section-title">Pricing &amp; limits</h1>
   <p class="section-desc">OneQAZ Trading Intelligence — remote MCP server at api.oneqaz.com</p>
-  <div class="note"><strong>Not investment advice.</strong> Every tool serves paper-trading research information
+  <div class="note"><strong>Not investment advice.</strong> Every tool serves market information computed from live
+    market prices and recalculated every 5–15 minutes; trades, positions and P&amp;L are paper trading
     (<code>data_classification=research_information_only</code>).</div>
   <div class="policy">
     <table class="plan">
@@ -1738,15 +1774,16 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
         <tr><th scope="row">API key</th><td>Not required</td><td>Required — <a href="https://api.oneqaz.com/keys" data-xlang>get a key</a></td></tr>
         <tr><th scope="row">Daily calls</th><td>1,500 per IP</td><td>50,000 per key</td></tr>
         <tr><th scope="row">Burst</th><td>60 / min</td><td>200 / min</td></tr>
-        <tr><th scope="row">Tools &amp; resources</th><td colspan="2">Identical — every tool is available on both tiers. Raw evidence and provenance are never paywalled.</td></tr>
+        <tr><th scope="row">Tools &amp; resources</th><td>Core tools and every track-record verification tool (prediction accuracy, active and resolved predictions, ledger integrity, calibration, strategy leaderboard). Trade history lists closed trades 24 hours after the close.</td><td>Everything in Free, plus paper-trading positions and the decision logs behind them, real-time trade history, bulk export of the prediction → trade → outcome chain, and correlation / lead-lag maps.</td></tr>
         <tr><th scope="row">Price</th><td>$0</td><td>Metered billing launches after our public SLA gate is met. Early access: <a href="mailto:contact@oneqaz.com">contact@oneqaz.com</a></td></tr>
       </tbody>
     </table>
     <section id="en-why">
-      <h2><span class="num">01</span>Why the same tools on both tiers?</h2>
-      <p>OneQAZ sells <strong>volume and reliability</strong>, not gated data. An AI agent must be able to verify our
+      <h2><span class="num">01</span>What stays free</h2>
+      <p>Verification is never paywalled. An AI agent must be able to verify our
         track record (<code>get_prediction_accuracy</code>, <code>get_ledger_integrity</code>, <code>get_resolved_predictions</code>)
-        before anyone pays — a paywalled trust layer defeats itself.</p>
+        before anyone pays — a paywalled trust layer defeats itself. Pro adds <strong>operational data and volume</strong>:
+        live paper-trading state, real-time trade history, bulk export, correlation maps and higher call limits.</p>
     </section>
     <section id="en-quota">
       <h2><span class="num">02</span>Quota signals</h2>
@@ -1766,7 +1803,8 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
   <div class="section-label">연결</div>
   <h1 class="section-title">요금·호출 한도</h1>
   <p class="section-desc">OneQAZ Trading Intelligence — api.oneqaz.com 원격 MCP 서버</p>
-  <div class="note"><strong>투자 자문이 아닙니다.</strong> 모든 툴은 가상매매 기반 연구 정보를 제공합니다
+  <div class="note"><strong>투자 자문이 아닙니다.</strong> 모든 툴은 실시간 시세로 5~15분마다 다시 계산한 시장 정보를
+    제공하며, 매매 내역·포지션·손익은 가상매매 결과입니다
     (<code>data_classification=research_information_only</code>).</div>
   <div class="policy">
     <table class="plan">
@@ -1775,15 +1813,16 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
         <tr><th scope="row">API 키</th><td>필요 없음</td><td>필요 — <a href="https://api.oneqaz.com/keys" data-xlang>키 받기</a></td></tr>
         <tr><th scope="row">일일 호출</th><td>IP당 1,500회</td><td>키당 50,000회</td></tr>
         <tr><th scope="row">순간 한도</th><td>분당 60회</td><td>분당 200회</td></tr>
-        <tr><th scope="row">툴·리소스</th><td colspan="2">동일 — 두 티어 모두 모든 툴을 쓸 수 있습니다. 원본 근거와 출처는 유료로 막지 않습니다.</td></tr>
+        <tr><th scope="row">툴·리소스</th><td>핵심 툴과 모든 기록 검증 툴(예측 정확도·진행 중·판정된 예측·원장 무결성·보정·전략 리더보드). 체결 이력은 청산 후 24시간이 지난 거래부터 보입니다.</td><td>무료의 전부 + 가상매매 포지션과 그 결정 기록, 실시간 체결 이력, 예측 → 체결 → 결과 일괄 내보내기, 상관·선후행 지도.</td></tr>
         <tr><th scope="row">가격</th><td>0원</td><td>공개 SLA 기준을 충족한 뒤 사용량 기반 과금을 시작합니다. 사전 신청: <a href="mailto:contact@oneqaz.com">contact@oneqaz.com</a></td></tr>
       </tbody>
     </table>
     <section id="ko-why">
-      <h2><span class="num">01</span>왜 두 티어의 툴이 같은가요?</h2>
-      <p>OneQAZ가 파는 것은 막아 둔 데이터가 아니라 <strong>호출량과 안정성</strong>입니다. AI 에이전트는 비용을 내기 전에
+      <h2><span class="num">01</span>무엇이 무료인가요?</h2>
+      <p>기록 검증은 유료로 막지 않습니다. AI 에이전트는 비용을 내기 전에
         우리 기록(<code>get_prediction_accuracy</code>, <code>get_ledger_integrity</code>, <code>get_resolved_predictions</code>)을
-        직접 검증할 수 있어야 합니다. 신뢰 계층을 유료로 막으면 그 자체가 신뢰를 무너뜨립니다.</p>
+        직접 검증할 수 있어야 합니다. 신뢰 계층을 유료로 막으면 그 자체가 신뢰를 무너뜨립니다. Pro는 <strong>운영 데이터와 호출량</strong>을
+        더합니다: 실시간 가상매매 상태, 실시간 체결 이력, 일괄 내보내기, 상관 지도, 더 높은 호출 한도.</p>
     </section>
     <section id="ko-quota">
       <h2><span class="num">02</span>호출 한도 신호</h2>
@@ -1842,7 +1881,7 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
       </ul>
     </div>
   </div>
-  <p class="oqz-footer-disc"><span data-l="en">Research information only — not investment advice. OneQAZ outputs are paper-trading research signals (simulated fills, no fees or taxes); past simulated performance does not predict future real-money returns.</span><span data-l="ko">연구용 정보이며 투자 자문이 아닙니다. OneQAZ의 산출물은 가상매매 기반 연구 시그널(시뮬레이션 체결, 수수료·세금 미반영)이며, 과거 시뮬레이션 성과는 미래의 실계좌 수익을 보장하지 않습니다.</span></p>
+  <p class="oqz-footer-disc"><span data-l="en">Public beta · Computed from live market prices and recalculated every 5–15 minutes. Not investment advice or a recommendation to buy or sell. Past hit rates and results do not guarantee future outcomes.</span><span data-l="ko">공개 베타 · 실시간 시세로 5~15분마다 다시 계산합니다. 투자 자문이 아니며 매수·매도를 권유하지 않습니다. 과거 적중률과 성과는 미래 결과를 보장하지 않습니다.</span></p>
   <p class="oqz-footer-copy">&copy; 2026 OneQAZ. All rights reserved.</p>
 </footer>
 <!-- /oqz:chrome-footer -->
@@ -1860,12 +1899,14 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
 
   function setOpen(open) {
     header.classList.toggle('open', open);
+    if (open) setHidden(false);
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
   btn.addEventListener('click', function (e) { e.stopPropagation(); setOpen(!header.classList.contains('open')); });
   doc.addEventListener('click', function (e) { if (!header.contains(e.target)) setOpen(false); });
   doc.addEventListener('keydown', function (e) { if (e.key === 'Escape') setOpen(false); });
-  window.addEventListener('resize', function () { if (window.innerWidth > 860) setOpen(false); });
+  window.addEventListener('resize', function () { if (window.innerWidth > 860) { setOpen(false); setHidden(false); } });
+  header.addEventListener('focusin', function () { setHidden(false); });
   header.querySelector('.oqz-menu').addEventListener('click', function (e) {
     if (e.target.closest && e.target.closest('a')) setOpen(false);
   });
@@ -1943,7 +1984,21 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
     });
   }
 
-  function onScroll() { header.classList.toggle('scrolled', (window.pageYOffset || root.scrollTop) > 12); }
+  // Phone widths: scrolling down slides the header away, scrolling up brings it back. Near the top,
+  // with the menu open, or with focus inside the header it always stays. iOS bounce past the end is ignored.
+  // The scroll progress bar (top edge) hides and returns together with the header.
+  function setHidden(h) { header.classList.toggle('oqz-hidden', h); root.classList.toggle('oqz-nav-hidden', h); }
+  var lastY = 0;
+  function onScroll() {
+    var y = Math.min(window.pageYOffset || root.scrollTop, root.scrollHeight - window.innerHeight);
+    header.classList.toggle('scrolled', y > 12);
+    if (y < 120 || window.innerWidth > 860 || header.classList.contains('open') || header.contains(doc.activeElement)) {
+      setHidden(false); lastY = y; return;
+    }
+    if (Math.abs(y - lastY) < 8) return;
+    setHidden(y > lastY);
+    lastY = y;
+  }
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 })();
@@ -2009,7 +2064,7 @@ _KEYS_HTML = """<!DOCTYPE html>
   --border:#3a3a4a;--hover:rgba(255,255,255,0.02);
   --font:'Outfit','Noto Sans KR',sans-serif;
   --scrollbar-thumb:rgba(255,255,255,0.1);
-  --nav-bg:rgba(28,28,36,0.9);
+  --nav-bg:rgb(28,28,36);
 }
 [data-theme="light"]{
   --bg:#e8e4de;--panel-bg:#f2efe9;--card-bg:#ece9e3;
@@ -2017,9 +2072,9 @@ _KEYS_HTML = """<!DOCTYPE html>
   --amber:#9e7520;--green:#2d7a3a;--red:#b03225;--blue:#4272a0;--gold:#8c6a38;
   --border:#cdc7bc;--hover:rgba(0,0,0,0.03);
   --scrollbar-thumb:rgba(0,0,0,0.15);
-  --nav-bg:rgba(242,239,233,0.9);
+  --nav-bg:rgb(242,239,233);
 }
-html{scroll-behavior:smooth;font-size:16px}
+html{scroll-behavior:smooth;font-size:16px;background:var(--bg)}
 body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.6;overflow-x:hidden}
 ::selection{background:var(--amber);color:var(--bg)}
 body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(0,0,0,0.06) 2px,rgba(0,0,0,0.06) 4px);transition:opacity .4s}
@@ -2097,7 +2152,7 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
    No backslashes, no triple quotes: the api.oneqaz.com copies live inside Python strings. */
 [data-lang="en"] [data-l="ko"],[data-lang="ko"] [data-l="en"]{display:none !important}
 [id]{scroll-margin-top:72px}
-.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s}
+.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s,transform .25s ease}
 .oqz-header.scrolled,.oqz-header.open{background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
 .oqz-brand{display:inline-flex;align-items:center;gap:10px;min-height:44px;padding-right:8px;color:var(--amber);text-decoration:none;font-family:var(--font);font-size:13px;font-weight:600;letter-spacing:3px;text-transform:uppercase}
 .oqz-brand img{width:26px;height:28px;filter:drop-shadow(0 0 6px rgba(212,168,83,0.3))}
@@ -2124,6 +2179,8 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
 .oqz-header a:focus-visible,.oqz-header button:focus-visible,.oqz-footer a:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 @media (max-width:860px){
   .oqz-header{padding:6px 12px;background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
+  .oqz-header.oqz-hidden{transform:translateY(-100%);box-shadow:none}
+  .oqz-nav-hidden .progress-bar{transform:translateY(-100%)}
   .oqz-menu-btn{display:inline-flex}
   .oqz-menu{display:none;position:absolute;top:100%;left:0;right:0;flex-direction:column;align-items:stretch;gap:0;max-height:calc(100vh - 56px);overflow-y:auto;padding:4px 16px 20px;background:var(--bg);border-bottom:1px solid var(--border);box-shadow:0 12px 24px rgba(0,0,0,0.25)}
   .oqz-header.open .oqz-menu{display:flex}
@@ -2145,6 +2202,8 @@ pre.snippet{background:var(--card-bg);border:1px solid var(--border);border-radi
   .oqz-footer-grid{grid-template-columns:repeat(2,1fr);gap:20px 16px}
   .oqz-footer li a{min-height:44px}
 }
+.progress-bar{transition:transform .25s ease}
+@media (prefers-reduced-motion:reduce){.oqz-header,.progress-bar{transition:none}}
 /* /oqz:chrome-css */
 </style>
 <script>
@@ -2302,7 +2361,7 @@ Authorization: Bearer &lt;your-key&gt;</pre>
       </ul>
     </div>
   </div>
-  <p class="oqz-footer-disc"><span data-l="en">Research information only — not investment advice. OneQAZ outputs are paper-trading research signals (simulated fills, no fees or taxes); past simulated performance does not predict future real-money returns.</span><span data-l="ko">연구용 정보이며 투자 자문이 아닙니다. OneQAZ의 산출물은 가상매매 기반 연구 시그널(시뮬레이션 체결, 수수료·세금 미반영)이며, 과거 시뮬레이션 성과는 미래의 실계좌 수익을 보장하지 않습니다.</span></p>
+  <p class="oqz-footer-disc"><span data-l="en">Public beta · Computed from live market prices and recalculated every 5–15 minutes. Not investment advice or a recommendation to buy or sell. Past hit rates and results do not guarantee future outcomes.</span><span data-l="ko">공개 베타 · 실시간 시세로 5~15분마다 다시 계산합니다. 투자 자문이 아니며 매수·매도를 권유하지 않습니다. 과거 적중률과 성과는 미래 결과를 보장하지 않습니다.</span></p>
   <p class="oqz-footer-copy">&copy; 2026 OneQAZ. All rights reserved.</p>
 </footer>
 <!-- /oqz:chrome-footer -->
@@ -2320,12 +2379,14 @@ Authorization: Bearer &lt;your-key&gt;</pre>
 
   function setOpen(open) {
     header.classList.toggle('open', open);
+    if (open) setHidden(false);
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
   btn.addEventListener('click', function (e) { e.stopPropagation(); setOpen(!header.classList.contains('open')); });
   doc.addEventListener('click', function (e) { if (!header.contains(e.target)) setOpen(false); });
   doc.addEventListener('keydown', function (e) { if (e.key === 'Escape') setOpen(false); });
-  window.addEventListener('resize', function () { if (window.innerWidth > 860) setOpen(false); });
+  window.addEventListener('resize', function () { if (window.innerWidth > 860) { setOpen(false); setHidden(false); } });
+  header.addEventListener('focusin', function () { setHidden(false); });
   header.querySelector('.oqz-menu').addEventListener('click', function (e) {
     if (e.target.closest && e.target.closest('a')) setOpen(false);
   });
@@ -2403,7 +2464,21 @@ Authorization: Bearer &lt;your-key&gt;</pre>
     });
   }
 
-  function onScroll() { header.classList.toggle('scrolled', (window.pageYOffset || root.scrollTop) > 12); }
+  // Phone widths: scrolling down slides the header away, scrolling up brings it back. Near the top,
+  // with the menu open, or with focus inside the header it always stays. iOS bounce past the end is ignored.
+  // The scroll progress bar (top edge) hides and returns together with the header.
+  function setHidden(h) { header.classList.toggle('oqz-hidden', h); root.classList.toggle('oqz-nav-hidden', h); }
+  var lastY = 0;
+  function onScroll() {
+    var y = Math.min(window.pageYOffset || root.scrollTop, root.scrollHeight - window.innerHeight);
+    header.classList.toggle('scrolled', y > 12);
+    if (y < 120 || window.innerWidth > 860 || header.classList.contains('open') || header.contains(doc.activeElement)) {
+      setHidden(false); lastY = y; return;
+    }
+    if (Math.abs(y - lastY) < 8) return;
+    setHidden(y > lastY);
+    lastY = y;
+  }
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 })();
@@ -2471,7 +2546,7 @@ _TERMS_HTML = """<!DOCTYPE html>
   --border:#3a3a4a;--hover:rgba(255,255,255,0.02);
   --font:'Outfit','Noto Sans KR',sans-serif;
   --scrollbar-thumb:rgba(255,255,255,0.1);
-  --nav-bg:rgba(28,28,36,0.9);
+  --nav-bg:rgb(28,28,36);
 }
 [data-theme="light"]{
   --bg:#e8e4de;--panel-bg:#f2efe9;--card-bg:#ece9e3;
@@ -2479,9 +2554,9 @@ _TERMS_HTML = """<!DOCTYPE html>
   --amber:#9e7520;--green:#2d7a3a;--red:#b03225;--blue:#4272a0;--gold:#8c6a38;
   --border:#cdc7bc;--hover:rgba(0,0,0,0.03);
   --scrollbar-thumb:rgba(0,0,0,0.15);
-  --nav-bg:rgba(242,239,233,0.9);
+  --nav-bg:rgb(242,239,233);
 }
-html{scroll-behavior:smooth;font-size:16px}
+html{scroll-behavior:smooth;font-size:16px;background:var(--bg)}
 body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.6;overflow-x:hidden}
 ::selection{background:var(--amber);color:var(--bg)}
 body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(0,0,0,0.06) 2px,rgba(0,0,0,0.06) 4px);transition:opacity .4s}
@@ -2548,7 +2623,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
    No backslashes, no triple quotes: the api.oneqaz.com copies live inside Python strings. */
 [data-lang="en"] [data-l="ko"],[data-lang="ko"] [data-l="en"]{display:none !important}
 [id]{scroll-margin-top:72px}
-.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s}
+.oqz-header{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;padding:6px 24px;transition:background-color .3s,box-shadow .3s,transform .25s ease}
 .oqz-header.scrolled,.oqz-header.open{background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
 .oqz-brand{display:inline-flex;align-items:center;gap:10px;min-height:44px;padding-right:8px;color:var(--amber);text-decoration:none;font-family:var(--font);font-size:13px;font-weight:600;letter-spacing:3px;text-transform:uppercase}
 .oqz-brand img{width:26px;height:28px;filter:drop-shadow(0 0 6px rgba(212,168,83,0.3))}
@@ -2575,6 +2650,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 .oqz-header a:focus-visible,.oqz-header button:focus-visible,.oqz-footer a:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 @media (max-width:860px){
   .oqz-header{padding:6px 12px;background:var(--nav-bg);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--border)}
+  .oqz-header.oqz-hidden{transform:translateY(-100%);box-shadow:none}
+  .oqz-nav-hidden .progress-bar{transform:translateY(-100%)}
   .oqz-menu-btn{display:inline-flex}
   .oqz-menu{display:none;position:absolute;top:100%;left:0;right:0;flex-direction:column;align-items:stretch;gap:0;max-height:calc(100vh - 56px);overflow-y:auto;padding:4px 16px 20px;background:var(--bg);border-bottom:1px solid var(--border);box-shadow:0 12px 24px rgba(0,0,0,0.25)}
   .oqz-header.open .oqz-menu{display:flex}
@@ -2596,6 +2673,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   .oqz-footer-grid{grid-template-columns:repeat(2,1fr);gap:20px 16px}
   .oqz-footer li a{min-height:44px}
 }
+.progress-bar{transition:transform .25s ease}
+@media (prefers-reduced-motion:reduce){.oqz-header,.progress-bar{transition:none}}
 /* /oqz:chrome-css */
 </style>
 <script>
@@ -2650,7 +2729,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   <div class="section-label">Legal</div>
   <h1 class="section-title">Terms of Service</h1>
   <p class="section-desc">OneQAZ Trading Intelligence — MCP Server &amp; API</p>
-  <div class="doc-meta">Last updated 2026-10-07 · Effective 2026-10-07</div>
+  <div class="doc-meta">Last updated 2026-11-03 · Effective 2026-11-10</div>
 
   <div class="toc">
     <a href="#en-service">Service</a><a href="#en-advice">Not advice</a><a href="#en-clients">AI clients</a>
@@ -2664,14 +2743,15 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   you agree to these Terms. If you operate an AI client or integration that connects to OneQAZ, you accept them on behalf
   of that client.</p>
 
-  <div class="note"><strong>Not investment advice.</strong> OneQAZ outputs are paper-trading research signals, not
-  recommendations to buy or sell. We do not execute trades, hold funds, or accept financial transactions.</div>
+  <div class="note"><strong>Not investment advice.</strong> OneQAZ provides market information computed from live market
+  prices; the trades, positions and P&amp;L it shows are paper trading. It does not make buy or sell recommendations.
+  We do not execute trades, hold funds, or accept financial transactions.</div>
 
   <div class="policy">
     <section id="en-service">
       <h2><span class="num">01</span>What this service is</h2>
       <p>OneQAZ exposes live market intelligence (crypto, Korean stocks, US stocks) and global macro context to AI clients
-      over the Model Context Protocol (MCP) and an HTTP API. It is a <strong>research-information service</strong>.</p>
+      over the Model Context Protocol (MCP) and an HTTP API. It is a <strong>market-information service</strong>, not an investment advisory service.</p>
       <p>The service can be used without an account. Access is attributed to the connecting client (AI platform, developer
       or organization) or, when one is used, to an API key — not to individual end users.</p>
     </section>
@@ -2680,8 +2760,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
       <h2><span class="num">02</span>Not investment advice</h2>
       <p>This is the most important term in this document.</p>
       <ul>
-        <li>OneQAZ outputs are <strong>research signals and observed market states</strong>, not recommendations to buy, sell or hold any asset.</li>
-        <li>Performance figures come from <strong>paper trading</strong> (simulated, no real money). Past simulated performance does not predict future real-money results.</li>
+        <li>OneQAZ outputs are <strong>signal scores and observed market states computed from live market prices</strong>, not recommendations to buy, sell or hold any asset.</li>
+        <li>Trade, position and P&amp;L figures come from <strong>paper trading</strong> (simulated, no real money). Past hit rates and results do not guarantee future outcomes, and paper-trading results do not predict real-money results.</li>
         <li>OneQAZ is <strong>not</strong> a licensed investment adviser, broker or financial institution and provides no personalized investment advice. Using the service creates no advisory or fiduciary relationship.</li>
         <li>Responses carry <code>disclaimer</code>, <code>is_investment_advice=false</code> and <code>data_classification=research_information_only</code>.</li>
         <li><strong>You are solely responsible for any trading or financial decision you make.</strong></li>
@@ -2694,7 +2774,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
       <ul>
         <li>Surface the <code>disclaimer</code> when quoting OneQAZ data to a person.</li>
         <li>Not present OneQAZ output as personalized investment advice or as a buy/sell recommendation.</li>
-        <li>Not strip the paper-trading context from performance figures.</li>
+        <li>Not strip the paper-trading context from trade, position or P&amp;L figures.</li>
         <li>Not attribute to OneQAZ a recommendation it did not make.</li>
         <li>Keep the <code>disclaimer</code>, <code>data_classification</code> and source (<code>_source</code>) fields intact when relaying data.</li>
       </ul>
@@ -2716,11 +2796,12 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
     <section id="en-access">
       <h2><span class="num">05</span>Access, API keys and rate limits</h2>
       <dl class="fields">
-        <div class="field"><dt>Free — no key</dt><dd>1,500 requests per day · 60 per minute</dd></div>
-        <div class="field"><dt>Pro — API key</dt><dd>50,000 requests per day · 200 per minute</dd></div>
+        <div class="field"><dt>Free — no key</dt><dd>1,500 requests per day · 60 per minute · core and verification tools</dd></div>
+        <div class="field"><dt>Pro — API key</dt><dd>50,000 requests per day · 200 per minute · adds operational data</dd></div>
       </dl>
       <ul>
         <li>Requests without a key use the Free tier. A request with an <strong>invalid, inactive or expired key is rejected</strong> with HTTP 401 and a <code>WWW-Authenticate</code> header; it is not silently downgraded.</li>
+        <li>The tools available depend on the tier. The Free tier includes the core tools and every track-record verification tool; on the Free tier, trade history lists closed trades 24 hours after the close. Pro adds paper-trading positions and the decision logs behind them, real-time trade history, bulk export and correlation / lead-lag maps. Tool names that were replaced keep working as hidden aliases and name their replacement in <code>_meta.deprecated</code>.</li>
         <li>Exceeding a limit returns HTTP 429 with a <code>Retry-After</code> header. Current limits are reported in <code>X-RateLimit-*</code> response headers.</li>
         <li>API keys are issued to the requester, must be kept confidential and must not be shared or resold. We may revoke a key that is misused or exposed.</li>
         <li>The Free tier is free of charge. Terms for paid (Pro) access or metered billing will be published before they take effect; unpaid Pro access may be suspended.</li>
@@ -2771,7 +2852,11 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 
     <section id="en-changes">
       <h2><span class="num">11</span>Changes</h2>
-      <p>These Terms take effect on 2026-10-07. We announce changes by updating the date above; continued use after a change
+      <p>These Terms take effect on 2026-11-10; until then the version of 2026-10-19 applies. Change on 2026-11-10 (announced 2026-11-03):
+      the tools available now depend on the tier — section 05 (the Free tier keeps the core tools and every track-record verification
+      tool, with trade history delayed 24 hours after the close; Pro adds operational data). Change on 2026-10-19: clarified that signal scores are computed from live market prices
+      and that only trade, position and P&amp;L figures are paper trading — sections 01–03 (no change to your rights or
+      obligations). We announce changes by updating the date above; continued use after a change
       means you accept the updated Terms. Previous versions are available in the
       <a href="https://github.com/wnsod/oneqaz/commits/main/terms.html" target="_blank" rel="noopener">public change history</a>.
       These Terms replace the Terms of Use dated 2026-07-08 previously published at <code>api.oneqaz.com/terms</code>.</p>
@@ -2801,7 +2886,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   <div class="section-label">법적 고지</div>
   <h1 class="section-title">이용약관</h1>
   <p class="section-desc">OneQAZ 트레이딩 인텔리전스 — MCP 서버 및 API</p>
-  <div class="doc-meta">최종 수정 2026-10-07 · 시행 2026-10-07</div>
+  <div class="doc-meta">최종 수정 2026-11-03 · 시행 2026-11-10</div>
 
   <div class="toc">
     <a href="#ko-service">서비스</a><a href="#ko-advice">투자자문 아님</a><a href="#ko-clients">AI 클라이언트</a>
@@ -2815,14 +2900,15 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
   것으로 봅니다. OneQAZ에 연결하는 AI 클라이언트나 연동 서비스를 운영하는 경우, 해당 클라이언트를 대표하여 본 약관에
   동의한 것으로 봅니다.</p>
 
-  <div class="note"><strong>투자 권유가 아닙니다.</strong> OneQAZ의 결과물은 페이퍼 트레이딩 기반 리서치 신호이며, 매수·매도를
-  권유하지 않습니다. OneQAZ는 매매를 실행하거나 자금을 보관하거나 금융 거래를 받지 않습니다.</div>
+  <div class="note"><strong>투자 권유가 아닙니다.</strong> OneQAZ는 실시간 시세로 계산한 시장 정보를 제공하며, OneQAZ가 보여 주는
+  매매 내역·포지션·손익은 가상매매(페이퍼 트레이딩) 결과입니다. 매수·매도를 권유하지 않으며, 매매를 실행하거나 자금을
+  보관하거나 금융 거래를 받지 않습니다.</div>
 
   <div class="policy">
     <section id="ko-service">
       <h2><span class="num">01</span>서비스의 성격</h2>
       <p>OneQAZ는 MCP(Model Context Protocol)와 HTTP API를 통해 AI 클라이언트에 라이브 시장 정보(암호화폐·국내주식·미국주식)와
-      글로벌 매크로 맥락을 제공하는 <strong>리서치 정보 서비스</strong>입니다.</p>
+      글로벌 매크로 맥락을 제공하는 <strong>시장 정보 서비스</strong>이며, 투자자문 서비스가 아닙니다.</p>
       <p>본 서비스는 계정 없이 이용할 수 있습니다. 이용은 개별 최종 사용자가 아니라 연결하는 클라이언트(AI 플랫폼·개발자·기관)
       또는 API 키를 사용한 경우 해당 키 단위로 귀속됩니다.</p>
     </section>
@@ -2831,8 +2917,8 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
       <h2><span class="num">02</span>투자자문이 아님</h2>
       <p>본 약관에서 가장 중요한 조항입니다.</p>
       <ul>
-        <li>OneQAZ의 결과물은 <strong>리서치 신호와 관측된 시장 상태</strong>이며, 어떤 자산의 매수·매도·보유 권유도 아닙니다.</li>
-        <li>성과 수치는 <strong>페이퍼 트레이딩</strong>(실제 자금 없는 모의매매) 결과이며, 과거 모의 성과가 실제 수익을 보장하지 않습니다.</li>
+        <li>OneQAZ의 결과물은 <strong>실시간 시세로 계산한 신호 점수와 관측된 시장 상태</strong>이며, 어떤 자산의 매수·매도·보유 권유도 아닙니다.</li>
+        <li>매매 내역·포지션·손익 수치는 <strong>페이퍼 트레이딩</strong>(실제 자금 없는 모의매매) 결과입니다. 과거 적중률과 성과는 미래 결과를 보장하지 않으며, 모의 성과가 실제 수익을 뜻하지 않습니다.</li>
         <li>OneQAZ는 투자자문업자·투자중개업자·금융기관이 <strong>아니며</strong>, 개인 맞춤형 투자자문을 제공하지 않습니다. 서비스 이용으로 자문 관계나 신탁 관계가 성립하지 않습니다.</li>
         <li>응답에는 <code>disclaimer</code>, <code>is_investment_advice=false</code>, <code>data_classification=research_information_only</code>가 포함됩니다.</li>
         <li><strong>모든 거래 및 재무 결정의 책임은 이용자 본인에게 있습니다.</strong></li>
@@ -2845,7 +2931,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
       <ul>
         <li>OneQAZ 데이터를 사람에게 인용할 때 <code>disclaimer</code>를 함께 표시할 것.</li>
         <li>OneQAZ 결과물을 개인 맞춤형 투자자문이나 매수·매도 권유로 제시하지 말 것.</li>
-        <li>성과 수치에서 페이퍼 트레이딩 맥락을 제거하지 말 것.</li>
+        <li>매매 내역·포지션·손익 수치에서 페이퍼 트레이딩 맥락을 제거하지 말 것.</li>
         <li>OneQAZ가 하지 않은 권유를 OneQAZ 출처로 표시하지 말 것.</li>
         <li>데이터를 전달할 때 <code>disclaimer</code>, <code>data_classification</code>, 출처(<code>_source</code>) 필드를 제거하거나 바꾸지 말 것.</li>
       </ul>
@@ -2867,12 +2953,13 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
     <section id="ko-access">
       <h2><span class="num">05</span>접근, API 키 및 호출 제한</h2>
       <dl class="fields">
-        <div class="field"><dt>Free — 키 없음</dt><dd>하루 1,500회 · 분당 60회</dd></div>
-        <div class="field"><dt>Pro — API 키</dt><dd>하루 50,000회 · 분당 200회</dd></div>
+        <div class="field"><dt>Free — 키 없음</dt><dd>하루 1,500회 · 분당 60회 · 핵심·검증 툴</dd></div>
+        <div class="field"><dt>Pro — API 키</dt><dd>하루 50,000회 · 분당 200회 · 운영 데이터 추가</dd></div>
       </dl>
       <ul>
         <li>키 없이 보낸 요청은 Free 등급으로 처리됩니다. <strong>유효하지 않거나 비활성·만료된 키로 보낸 요청은 거부</strong>되며
         HTTP 401과 <code>WWW-Authenticate</code> 헤더가 반환됩니다(무료 등급으로 조용히 낮춰 처리하지 않습니다).</li>
+        <li>쓸 수 있는 툴은 등급에 따라 다릅니다. Free 등급에는 핵심 툴과 모든 기록 검증 툴이 포함되며, Free 등급의 체결 이력은 청산 후 24시간이 지난 거래부터 보입니다. Pro는 가상매매 포지션과 그 결정 기록, 실시간 체결 이력, 일괄 내보내기, 상관·선후행 지도를 더합니다. 이름이 바뀐 툴은 숨김 별칭으로 계속 동작하며 <code>_meta.deprecated</code>에 대체 툴을 알려 줍니다.</li>
         <li>제한을 초과하면 HTTP 429와 <code>Retry-After</code> 헤더가 반환됩니다. 현재 한도는 <code>X-RateLimit-*</code> 응답 헤더로 안내됩니다.</li>
         <li>API 키는 요청자에게 발급되며 비밀로 유지해야 하고, 공유·재판매할 수 없습니다. 오용되거나 노출된 키는 폐기할 수 있습니다.</li>
         <li>Free 등급은 무료입니다. 유료(Pro) 이용이나 사용량 기반 과금 조건은 시행 전에 공개하며, 미납 시 Pro 이용이 중지될 수 있습니다.</li>
@@ -2921,7 +3008,10 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 
     <section id="ko-changes">
       <h2><span class="num">11</span>약관 변경</h2>
-      <p>본 약관은 2026년 10월 7일부터 시행합니다. 변경 사항은 상단의 날짜를 갱신하여 알리며,
+      <p>본 약관은 2026년 11월 10일부터 시행하며, 그 전까지는 2026-10-19 약관을 적용합니다. 2026-11-10 변경(2026-11-03 공지):
+      쓸 수 있는 툴이 등급에 따라 달라집니다 — 05조(Free 등급은 핵심 툴과 모든 기록 검증 툴을 유지하며 체결 이력은 청산 후 24시간 뒤부터 보이고,
+      Pro는 운영 데이터를 더함). 2026-10-19 변경: 신호 점수는 실시간 시세로 계산하며 매매 내역·포지션·손익만
+      가상매매임을 명확히 함 — 01~03조(이용자의 권리·의무 변경 없음). 변경 사항은 상단의 날짜를 갱신하여 알리며,
       변경 후 계속 이용하면 변경된 약관에 동의한 것으로 봅니다. 이전 약관은
       <a href="https://github.com/wnsod/oneqaz/commits/main/terms.html" target="_blank" rel="noopener">공개 변경 이력</a>에서 확인할 수 있습니다.
       본 약관은 <code>api.oneqaz.com/terms</code>에 게시돼 있던 2026-07-08 이용약관을 대체합니다.</p>
@@ -2988,7 +3078,7 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
       </ul>
     </div>
   </div>
-  <p class="oqz-footer-disc"><span data-l="en">Research information only — not investment advice. OneQAZ outputs are paper-trading research signals (simulated fills, no fees or taxes); past simulated performance does not predict future real-money returns.</span><span data-l="ko">연구용 정보이며 투자 자문이 아닙니다. OneQAZ의 산출물은 가상매매 기반 연구 시그널(시뮬레이션 체결, 수수료·세금 미반영)이며, 과거 시뮬레이션 성과는 미래의 실계좌 수익을 보장하지 않습니다.</span></p>
+  <p class="oqz-footer-disc"><span data-l="en">Public beta · Computed from live market prices and recalculated every 5–15 minutes. Not investment advice or a recommendation to buy or sell. Past hit rates and results do not guarantee future outcomes.</span><span data-l="ko">공개 베타 · 실시간 시세로 5~15분마다 다시 계산합니다. 투자 자문이 아니며 매수·매도를 권유하지 않습니다. 과거 적중률과 성과는 미래 결과를 보장하지 않습니다.</span></p>
   <p class="oqz-footer-copy">&copy; 2026 OneQAZ. All rights reserved.</p>
 </footer>
 <!-- /oqz:chrome-footer -->
@@ -3006,12 +3096,14 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
 
   function setOpen(open) {
     header.classList.toggle('open', open);
+    if (open) setHidden(false);
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
   btn.addEventListener('click', function (e) { e.stopPropagation(); setOpen(!header.classList.contains('open')); });
   doc.addEventListener('click', function (e) { if (!header.contains(e.target)) setOpen(false); });
   doc.addEventListener('keydown', function (e) { if (e.key === 'Escape') setOpen(false); });
-  window.addEventListener('resize', function () { if (window.innerWidth > 860) setOpen(false); });
+  window.addEventListener('resize', function () { if (window.innerWidth > 860) { setOpen(false); setHidden(false); } });
+  header.addEventListener('focusin', function () { setHidden(false); });
   header.querySelector('.oqz-menu').addEventListener('click', function (e) {
     if (e.target.closest && e.target.closest('a')) setOpen(false);
   });
@@ -3089,7 +3181,21 @@ body,.fields,.note{transition:background-color .4s,color .4s,border-color .4s}
     });
   }
 
-  function onScroll() { header.classList.toggle('scrolled', (window.pageYOffset || root.scrollTop) > 12); }
+  // Phone widths: scrolling down slides the header away, scrolling up brings it back. Near the top,
+  // with the menu open, or with focus inside the header it always stays. iOS bounce past the end is ignored.
+  // The scroll progress bar (top edge) hides and returns together with the header.
+  function setHidden(h) { header.classList.toggle('oqz-hidden', h); root.classList.toggle('oqz-nav-hidden', h); }
+  var lastY = 0;
+  function onScroll() {
+    var y = Math.min(window.pageYOffset || root.scrollTop, root.scrollHeight - window.innerHeight);
+    header.classList.toggle('scrolled', y > 12);
+    if (y < 120 || window.innerWidth > 860 || header.classList.contains('open') || header.contains(doc.activeElement)) {
+      setHidden(false); lastY = y; return;
+    }
+    if (Math.abs(y - lastY) < 8) return;
+    setHidden(y > lastY);
+    lastY = y;
+  }
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 })();

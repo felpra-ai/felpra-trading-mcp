@@ -29,6 +29,7 @@ from oneqaz_trading_mcp.resources.resource_response import (
     mcp_error, MCPErrorCode, MCPErrorAction, wrap_tool_response,
     clamp_limit, hoist_constant_fields, truncation_fields,
 )
+from oneqaz_trading_mcp.tools.trade_history import SUM_AGGREGATION_POSITIONS, sum_fields_external
 
 # [2026-09-22] 통계 표본과 반환 행수 분리 (trade_history 와 동일한 이유).
 # ⚠️ profitable/losing/avg_pnl/avg_ai_score 는 **반환된 행에서** 계산된다.
@@ -69,12 +70,33 @@ def _positions_total(data: dict) -> int:
     return len(data.get("positions", []) or [])
 
 
+def _roi_filter_label(data: dict) -> str:
+    """[2026-10-18 첫접촉 T2] ROI 필터가 걸린 호출(get_profitable/losing_positions)이면 그 조건 문구.
+
+    종전 요약은 필터를 보지 않아 이익 포지션만 고른 결과를 '69개 보유, 그중 69개(100%)가 이익' 으로 말했다
+    (실제 보유 213). 필터가 있으면 '조건에 맞는 N개' 로만 말하고 비율은 내지 않는다.
+    """
+    f = data.get("filters") or {}
+    lo, hi = f.get("min_roi"), f.get("max_roi")
+    if lo is not None and hi is not None:
+        return f"ROI {lo:+.2f}%~{hi:+.2f}%"
+    if lo is not None:
+        return f"ROI ≥ {lo:+.2f}%"
+    if hi is not None:
+        return f"ROI ≤ {hi:+.2f}%"
+    return ""
+
+
 def _ai_summary_positions(data: dict) -> str:
     market_id = data.get("market_id", "")
     stats = data.get("stats", {}) or {}
     total = _positions_total(data)
+    flt = _roi_filter_label(data)
+    if flt:
+        return (f"{market_id} 시뮬레이션 포지션 중 {flt} 조건 {total}개 — avg {stats.get('avg_pnl', 0):+.2f}% "
+                "(필터 결과 — 전체 보유 수·이익 비율은 get_positions)")
     return (
-        f"{market_id} 포지션 {total}개 — "
+        f"{market_id} 시뮬레이션 포지션 {total}개 — "
         f"이익 {stats.get('profitable', 0)} / 손실 {stats.get('losing', 0)}, "
         f"avg {stats.get('avg_pnl', 0):+.2f}%"
     )
@@ -85,8 +107,14 @@ def _user_summary_positions(data: dict) -> str:
     label = _market_label(market_id)
     stats = data.get("stats", {}) or {}
     total = _positions_total(data)
+    flt = _roi_filter_label(data)
     if total == 0:
-        return f"{label} 시장에 현재 보유 중인 포지션이 없습니다."
+        if flt:
+            return f"{label} 시장에 {flt} 조건의 시뮬레이션 포지션이 없습니다."
+        return f"{label} 시장에 현재 보유 중인 시뮬레이션 포지션이 없습니다."
+    if flt:
+        return (f"{label} 시장의 시뮬레이션 포지션 중 {flt} 조건에 맞는 것은 {total}개, "
+                f"평균 수익률 {stats.get('avg_pnl', 0) or 0:+.2f}%입니다(필터 결과 — 전체 보유 현황은 get_positions).")
     profitable = stats.get("profitable", 0)
     avg = stats.get("avg_pnl", 0) or 0
     win_pct = round(profitable / total * 100) if total else 0
@@ -101,7 +129,7 @@ def _ai_summary_position_detail(data: dict) -> str:
     pos = data.get("position", {}) or {}
     return (
         f"{coin} 포지션 — 수익률 {pos.get('profit_loss_pct', 0):+.2f}%, "
-        f"전략 {pos.get('current_strategy', '?')}, AI 점수 {pos.get('ai_score', 0):.2f}"
+        f"개시 시 전략 {pos.get('entry_strategy') or '?'}, AI 점수 {pos.get('ai_score', 0):.2f}"
     )
 
 
@@ -120,9 +148,9 @@ def _ai_summary_strategy_dist(data: dict) -> str:
         return f"{data.get('market_id', '')} 전략 분포 — 비어있음"
     top = dist[0]
     return (
-        f"{data.get('market_id', '')} 전략 {len(dist)}종 — "
-        f"top: {top.get('current_strategy', '?')} {top.get('count', 0)}개 (avg {top.get('avg_pnl', 0):+.2f}%, "
-        f"승률 {top.get('win_rate', 0):.1f}%)"
+        f"{data.get('market_id', '')} 보유 포지션 개시 시 전략 {len(dist)}종 — "
+        f"top: {top.get('strategy', '?')} {top.get('count', 0)}개 (평균 미실현 {top.get('avg_unrealized_pnl_pct', 0):+.2f}%, "
+        f"현재 이익 중 {top.get('share_in_profit_unrealized_pct', 0):.1f}% — 미실현, 승률 아님)"
     )
 
 
@@ -132,7 +160,8 @@ def _user_summary_strategy_dist(data: dict) -> str:
     if not dist:
         return f"{label} 시장에 현재 활성화된 전략이 없습니다."
     top = dist[0]
-    return f"{label} 시장에서 가장 많이 쓰이는 전략은 '{top.get('current_strategy', '?')}'이며 {top.get('count', 0)}개 종목에 적용되어 있습니다."
+    return (f"{label} 시장 보유 포지션의 개시 시 전략은 '{top.get('strategy', '?')}'가 {top.get('count', 0)}개로 가장 많습니다"
+            f"(수익률은 미실현 평가).")
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +287,8 @@ def _get_positions(
                     "total_pnl": round(total_pnl, 2),
                     "avg_pnl": round(avg_pnl, 2),
                     "avg_ai_score": round(avg_ai_score, 2),
+                    # [2026-10-18 카나리 후속 F7] 외부엔 정의가 붙은 합·평균(내부 모양은 동결 중 그대로)
+                    "_external": sum_fields_external(total_pnl, avg_pnl, SUM_AGGREGATION_POSITIONS),
                 }
             else:
                 stats = {
@@ -267,6 +298,7 @@ def _get_positions(
                     "total_pnl": 0,
                     "avg_pnl": 0,
                     "avg_ai_score": 0,
+                    "_external": sum_fields_external(0.0, 0.0, SUM_AGGREGATION_POSITIONS),
                 }
             
             # [2026-09-22] 행만 페이지로 자른다. stats 는 스캔 전체 기준 유지.
@@ -293,7 +325,7 @@ def _get_positions(
             for p in page[:5]:
                 sym = p.get("symbol") or p.get("coin", "?")
                 pnl = p.get("profit_loss_pct", 0)
-                strategy = p.get("current_strategy", "?")
+                strategy = p.get("entry_strategy") or "?"  # [10-20 K12] current_strategy 는 기록 결함
                 progress = p.get("target_progress")
                 progress_str = f", 목표 {progress}%" if progress else ""
                 summary_lines.append(f"  - {sym}: {pnl:+.2f}% ({strategy}{progress_str})")
@@ -379,7 +411,7 @@ def _get_position_detail(market_id: str, coin: str) -> Dict[str, Any]:
             
             # LLM 요약
             pnl = position.get("profit_loss_pct", 0)
-            strategy = position.get("current_strategy", "?")
+            strategy = position.get("entry_strategy") or "?"  # [10-20 K12] current_strategy 는 기록 결함
             ai_score = position.get("ai_score", 0)
             ai_reason = position.get("ai_reason", "")
             
@@ -419,38 +451,44 @@ def _get_strategy_distribution(market_id: str) -> Dict[str, Any]:
     try:
         with connect_readonly(db_path) as conn:
 
+            # [2026-10-20 카나리 K5·K12] 묶음 기준 = entry_strategy(진입 시 기록). current_strategy 는 매수 INSERT 가
+            #   비워 두고 재로드가 'trend' 로 채워 3시장 사실상 전부 'trend' 였다(기록 결함, Core 수리 대기).
+            #   보유 비율은 **미실현**(현재가 평가)이다 — 종전 'win_rate'(승률) 표기는 10-19 76.2% → 10-20 16.2% 로
+            #   하루 사이 뒤집혔다. 실현 승률은 analyze_trades·get_performance_metrics.
             cursor = conn.execute("""
-                SELECT current_strategy,
+                SELECT COALESCE(NULLIF(entry_strategy, ''), 'unknown') AS strategy,
                        COUNT(*) as count,
                        AVG(profit_loss_pct) as avg_pnl,
-                       SUM(CASE WHEN profit_loss_pct > 0 THEN 1 ELSE 0 END) as wins
+                       SUM(CASE WHEN profit_loss_pct > 0 THEN 1 ELSE 0 END) as in_profit
                 FROM virtual_positions
-                GROUP BY current_strategy
+                GROUP BY 1
                 ORDER BY count DESC
             """)
-            
+
             distribution = []
             for row in cursor.fetchall():
                 d = dict(row)
-                d["avg_pnl"] = round(d["avg_pnl"] or 0, 2)
-                d["win_rate"] = round(d["wins"] / d["count"] * 100, 1) if d["count"] > 0 else 0
+                d["avg_unrealized_pnl_pct"] = round(d.pop("avg_pnl") or 0, 2)
+                d["share_in_profit_unrealized_pct"] = (
+                    round(d["in_profit"] / d["count"] * 100, 1) if d["count"] > 0 else 0)
                 distribution.append(d)
-            
+
             # LLM 요약
-            summary_lines = [f"[{market_id.upper()} 전략 분포]"]
+            summary_lines = [f"[{market_id.upper()} 보유 포지션 개시 시 전략 분포 — 미실현]"]
             for d in distribution:
-                strategy = d.get("current_strategy", "unknown")
-                count = d.get("count", 0)
-                avg_pnl = d.get("avg_pnl", 0)
-                win_rate = d.get("win_rate", 0)
-                summary_lines.append(f"- {strategy}: {count}개, 평균 {avg_pnl:+.2f}%, 승률 {win_rate:.1f}%")
-            
+                summary_lines.append(
+                    f"- {d.get('strategy', 'unknown')}: {d.get('count', 0)}개, 평균 미실현 "
+                    f"{d.get('avg_unrealized_pnl_pct', 0):+.2f}%, 현재 이익 중 {d.get('share_in_profit_unrealized_pct', 0):.1f}%")
+
             return {
                 "market_id": market_id,
                 "distribution": distribution,
+                "distribution_basis": ("Open positions grouped by entry_strategy. avg_unrealized_pnl_pct and "
+                                       "share_in_profit_unrealized_pct are mark-to-market on open positions — not a win "
+                                       "rate of closed trades (see analyze_trades / get_performance_metrics)."),
                 "_llm_summary": "\n".join(summary_lines),
             }
-            
+
     except Exception as e:
         logger.error(f"Failed to get strategy distribution for {market_id}: {e}")
         return mcp_error(MCPErrorCode.NO_DATA, str(e), market_id=market_id)
@@ -472,47 +510,28 @@ def register_position_tools(mcp, cache):
         fq_losing_positions, fq_strategy_distribution,
     )
     
-    @mcp.tool(title='Positions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_positions(
-        market_id: Annotated[str, Field(
-            description='Market ID (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
-        )],
-        min_roi: Annotated[Optional[float], Field(
-            description='Min ROI % filter (e.g., -5.0)'
-        )] = None,
-        max_roi: Annotated[Optional[float], Field(
-            description='Max ROI % filter (e.g., 10.0)'
-        )] = None,
-        strategy: Annotated[Optional[str], Field(
-            description='Strategy filter (e.g., trend, scalping)'
-        )] = None,
-        sort_by: Annotated[str, Field(
-            description='Sort field (profit_loss_pct, entry_timestamp, holding_duration, ai_score)'
-        )] = 'profit_loss_pct',
-        sort_order: Annotated[str, Field(
-            description='Sort direction (desc, asc)'
-        )] = 'desc',
-        limit: Annotated[int, Field(
-            description=('Max rows returned (default 50, max 1000). Rows are paginated; '
-                         'see total_available / truncated. NOTE: stats (profitable, '
-                         'avg_pnl, avg_ai_score) are aggregated over all open positions, '
-                         'not over the returned rows — see stats_scope.')
-        )] = _POS_LIMIT_DEFAULT,
-    ) -> PositionsEnvelope:
-        """
-        Purpose: List current paper-trading positions, with dynamic filters (ROI / strategy / sort).
-        Triggers (casual questions too): "what are you holding?", "current positions?",
-            "뭐 들고 있어?", "what's the exposure / portfolio?", "any winners / losers right now?",
-            "how's the book doing?". Paper-trading positions (NOT real money).
-        When to call: position dashboards, drawdown checks, exposure audits,
-            and any "what's held / how's the portfolio?" question.
-        Prerequisites: market://{market_id}/status recommended for context.
-        Next steps: get_position_detail, get_strategy_distribution.
-        Caveats: paper-trading data only. Positions are not real money holdings.
+    async def _positions_impl(
+        market_id: str,
+        min_roi: Optional[float] = None,
+        max_roi: Optional[float] = None,
+        strategy: Optional[str] = None,
+        sort_by: str = "profit_loss_pct",
+        sort_order: Optional[str] = None,
+        limit: int = _POS_LIMIT_DEFAULT,
+        pnl: str = "all",
+    ) -> Dict[str, Any]:
+        """get_positions 와 숨김 별칭(get_profitable_positions·get_losing_positions)이 같이 쓰는 본문.
 
-
+        pnl='profit' = ROI ≥ +0.01% (min_roi 를 주면 그 값), 'loss' = ROI ≤ −0.01% (max_roi 를 주면 그 값)·
+        기본 정렬 오름차순(손실 큰 것부터). 'all' + 기본값 = 종전 get_positions 와 같은 결과.
         """
-        cache_key = f"positions_{market_id}_{min_roi}_{max_roi}_{strategy}_{sort_by}_{sort_order}_{limit}"
+        if pnl == "profit" and min_roi is None:
+            min_roi = 0.01
+        if pnl == "loss" and max_roi is None:
+            max_roi = -0.01
+        if sort_order is None:
+            sort_order = "asc" if pnl == "loss" else "desc"
+        cache_key = f"positions_{market_id}_{min_roi}_{max_roi}_{strategy}_{sort_by}_{sort_order}_{limit}_{pnl}"
         cached = cache.get(cache_key, ttl=CACHE_TTL_POSITIONS)
         if cached:
             logger.debug(f"Cache hit: {cache_key}")
@@ -531,16 +550,66 @@ def register_position_tools(mcp, cache):
             limit=limit,
         )
 
+        na_fn, fq_fn = {
+            "profit": (for_profitable_positions, fq_profitable_positions),
+            "loss": (for_losing_positions, fq_losing_positions),
+        }.get(pnl, (for_positions, fq_positions))
         wrapped = wrap_tool_response(
             result, "positions",
             _ai_summary_positions, _user_summary_positions,
-            next_actions_fn=for_positions,
-            followup_questions_fn=fq_positions,
+            next_actions_fn=na_fn,
+            followup_questions_fn=fq_fn,
         )
         cache.set(cache_key, wrapped)
         return wrapped
 
-    @mcp.tool(title='Position Detail', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Positions', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_positions(
+        market_id: Annotated[str, Field(
+            description='Market ID (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )],
+        pnl: Annotated[Literal["all", "profit", "loss"], Field(
+            description='Open P&L filter: all (default), profit (ROI >= +0.01%), loss (ROI <= -0.01%, worst first). '
+                        'min_roi / max_roi override the threshold.'
+        )] = "all",
+        min_roi: Annotated[Optional[float], Field(
+            description='Min ROI % filter (e.g., -5.0)'
+        )] = None,
+        max_roi: Annotated[Optional[float], Field(
+            description='Max ROI % filter (e.g., 10.0)'
+        )] = None,
+        strategy: Annotated[Optional[str], Field(
+            description='Strategy filter (e.g., trend, scalping)'
+        )] = None,
+        sort_by: Annotated[str, Field(
+            description='Sort field (profit_loss_pct, entry_timestamp, holding_duration, ai_score)'
+        )] = 'profit_loss_pct',
+        sort_order: Annotated[Optional[str], Field(
+            description='Sort direction (desc, asc). Default: desc, or asc when pnl=loss.'
+        )] = None,
+        limit: Annotated[int, Field(
+            description=('Max rows returned (default 50, max 1000). Rows are paginated; '
+                         'see total_available / truncated. NOTE: stats (profitable, '
+                         'avg_pnl, avg_ai_score) are aggregated over all open positions, '
+                         'not over the returned rows — see stats_scope.')
+        )] = _POS_LIMIT_DEFAULT,
+    ) -> PositionsEnvelope:
+        """
+        Call this when the user asks what the paper-trading book holds right now — open positions with their
+            unrealized P&L, filterable by profit / loss, ROI range and strategy.
+        Triggers (casual questions too): "what are you holding?", "current positions?",
+            "뭐 들고 있어?", "what's the exposure / portfolio?", "any winners / losers right now?",
+            "지금 뭐가 물려 있어?", "how's the book doing?". Paper-trading positions (NOT real money).
+        When to call: position dashboards, drawdown checks, exposure audits; pnl="loss" for "what's underwater?",
+            pnl="profit" for "what's winning?".
+        Prerequisites: market://{market_id}/status is useful first for context.
+        Next steps: get_position_detail, get_strategy_distribution.
+        Caveats: paper-trading data only. Positions are not real money holdings.
+        """
+        return await _positions_impl(market_id=market_id, min_roi=min_roi, max_roi=max_roi, strategy=strategy,
+                                     sort_by=sort_by, sort_order=sort_order, limit=limit, pnl=pnl)
+
+    @mcp.tool(title='Position Detail', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_position_detail(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -558,7 +627,7 @@ def register_position_tools(mcp, cache):
             "why are you holding X?", "그 종목 지금 수익률 어때?", "tell me about the AAPL position".
         When to call: full context for one ticker.
         Prerequisites: confirm the symbol holds a position via get_positions.
-        Next steps: get_signal_detail, get_role_analysis.
+        Next steps: explain_decision (include=["history","roles"]).
         Caveats: returns an error envelope when no position exists for the symbol.
 
         """
@@ -586,7 +655,9 @@ def register_position_tools(mcp, cache):
         cache.set(cache_key, wrapped)
         return wrapped
     
-    @mcp.tool(title='Profitable Positions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 목록에 나오지 않고 호출은 받는다(tier_registry.TOOL_ALIASES · 응답 _meta.deprecated).
+    #   본문 = get_positions(pnl=...) 와 같은 호출(같은 캐시·같은 결과).
+    @mcp.tool(title='Profitable Positions (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_profitable_positions(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -594,33 +665,11 @@ def register_position_tools(mcp, cache):
         limit: Annotated[int, Field(
             description='Max results (default 20)'
         )] = 20,
-    ) -> ProfitablePositionsEnvelope:
-        """
-        Purpose: Profitable paper positions (ROI > 0). Convenience wrapper around get_positions(min_roi=0.01).
-        Triggers (casual questions too): "what's winning right now?", "지금 뭐가 수익 나고 있어?",
-            "show me the green ones", "best open positions?", "어떤 종목이 잘 가고 있어?".
-        When to call: quickly surface winning tickers.
-        Prerequisites: none.
-        Next steps: get_position_detail for full context.
-        Caveats: paper-trading data only.
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_positions(pnl="profit")."""
+        return await _positions_impl(market_id=market_id, pnl="profit", limit=limit)
 
-        """
-        result = await asyncio.to_thread(
-            _get_positions,
-            market_id=market_id,
-            min_roi=0.01,
-            sort_by="profit_loss_pct",
-            sort_order="desc",
-            limit=limit,
-        )
-        return wrap_tool_response(
-            result, "positions",
-            _ai_summary_positions, _user_summary_positions,
-            next_actions_fn=for_profitable_positions,
-            followup_questions_fn=fq_profitable_positions,
-        )
-
-    @mcp.tool(title='Losing Positions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Losing Positions (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_losing_positions(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -628,33 +677,11 @@ def register_position_tools(mcp, cache):
         limit: Annotated[int, Field(
             description='Max results (default 20)'
         )] = 20,
-    ) -> LosingPositionsEnvelope:
-        """
-        Purpose: Losing paper positions (ROI < 0). Convenience wrapper around get_positions(max_roi=-0.01).
-        Triggers (casual questions too): "what's underwater?", "지금 뭐가 물려 있어?",
-            "show me the red ones", "any positions in trouble?", "얼마나 손실 중이야?".
-        When to call: drawdown / risk review.
-        Prerequisites: none.
-        Next steps: get_position_detail, get_role_analysis.
-        Caveats: paper-trading data only.
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_positions(pnl="loss")."""
+        return await _positions_impl(market_id=market_id, pnl="loss", limit=limit)
 
-        """
-        result = await asyncio.to_thread(
-            _get_positions,
-            market_id=market_id,
-            max_roi=-0.01,
-            sort_by="profit_loss_pct",
-            sort_order="asc",
-            limit=limit,
-        )
-        return wrap_tool_response(
-            result, "positions",
-            _ai_summary_positions, _user_summary_positions,
-            next_actions_fn=for_losing_positions,
-            followup_questions_fn=fq_losing_positions,
-        )
-
-    @mcp.tool(title='Strategy Distribution', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Strategy Distribution', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_strategy_distribution(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -665,7 +692,7 @@ def register_position_tools(mcp, cache):
         Triggers (casual questions too): "what strategies are you running?", "무슨 전략 돌리고 있어?",
             "which strategy holds the most positions?", "전략별 성적 어때?", "is one strategy dominating?".
         When to call: diversification audit, per-strategy performance check.
-        Prerequisites: get_positions recommended for raw rows.
+        Prerequisites: get_positions is useful first for raw rows.
         Next steps: market://{market_id}/derived/strategy-fitness, signals/feedback.
         Caveats: empty distribution when no positions are open.
 

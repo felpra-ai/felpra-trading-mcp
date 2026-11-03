@@ -115,6 +115,9 @@ def _load_fear_greed_index() -> Dict[str, Any]:
             "classification": fg_class,
             "adjustment": adjustment,
             "interpretation": _interpret_fear_greed(fg_value, fg_class),
+            # [2026-10-18 첫접촉 D1·CF2] 외부 주체에게는 처방(매수 기회·손절선·익절·진입 자제) 없는 구간 서술만.
+            #   내부(에이전트 프롬프트 입력)는 10-20 판정 동결 기간이라 원문 그대로 — 경계 변환이 이 표식을 적용한다.
+            "_external": {"interpretation": _describe_fear_greed_band(fg_value)},
         }
         result["_llm_summary"] = _generate_fear_greed_text(result)
         return result
@@ -127,6 +130,25 @@ def _load_fear_greed_index() -> Dict[str, Any]:
             action=MCPErrorAction.RETRY,
             action_value="60",
         )
+
+def _describe_fear_greed_band(value: Any) -> str:
+    """[2026-10-18 첫접촉] 구간 서술만(결론·처방 없음) — 외부 주체용."""
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return "Fear & Greed value unavailable."
+    if v <= 25:
+        band = "극도의 공포 구간(0~25)"
+    elif v <= 45:
+        band = "공포 우세 구간(26~45)"
+    elif v >= 75:
+        band = "극도의 탐욕 구간(75~100)"
+    elif v >= 55:
+        band = "탐욕 우세 구간(55~74)"
+    else:
+        band = "중립 구간(46~54)"
+    return f"{band} — 시장 심리 지수의 위치이며, 이후 가격 방향에 대한 판단이 아니다."
+
 
 def _interpret_fear_greed(value: int, classification: str) -> str:
     """Fear & Greed 해석"""
@@ -326,6 +348,12 @@ def _load_market_context() -> Dict[str, Any]:
         "regime_analysis": regime_analysis,
         "sentiment_regime_aligned": aligned,
         "alignment_note": alignment_note,
+        # [2026-10-18 첫접촉 D1·CF2] 외부 주체용 — 관측 대조만(처방 없음). 내부는 동결 기간 원문 유지.
+        "_external": {"alignment_note": (
+            f"Fear & Greed {fg_value} 와 4-Layer 레짐 '{regime_analysis.get('regime', 'N/A')}' 의 방향 "
+            f"{'일치' if aligned else '불일치'} — 서로 다른 입력(심리 지수 vs 가격 레짐)의 관측 대조이며 "
+            "이후 가격 방향에 대한 판단이 아니다."
+        )},
     }
     lines = [
         "[통합 시장 컨텍스트]",
@@ -342,13 +370,27 @@ def _load_market_context() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _ai_summary_indicators(data: dict) -> str:
-    fg = data.get("fear_greed", data)
-    value = fg.get("value", "?")
-    classification = fg.get("classification", "?")
-    regime = data.get("regime_analysis", data.get("regime", {}))
-    regime_label = regime.get("regime", "?") if isinstance(regime, dict) else "?"
-    regime_score = regime.get("score", 0) if isinstance(regime, dict) else 0
-    return f"시장지표: Fear&Greed={value}({classification}), 레짐={regime_label}(점수 {regime_score:.2f})."
+    """[2026-10-18 카나리 F5] 세 resource 의 모양이 다르다 — fear-greed(평면 value) · regime(평면 regime 문자열)
+    · context(fear_greed{} + regime_analysis{}). 종전엔 한 모양만 가정해 regime·fear-greed 요약이
+    "Fear&Greed=?(?), 레짐=?(점수 0.00)" 같은 자리표시 값을 냈다. 없는 쪽은 말하지 않는다."""
+    fg = data.get("fear_greed") if isinstance(data.get("fear_greed"), dict) else (data if "value" in data else None)
+    if isinstance(data.get("regime_analysis"), dict):
+        rg = data["regime_analysis"]
+    elif isinstance(data.get("regime"), str):
+        rg = data
+    else:
+        rg = None
+    parts = []
+    if fg and fg.get("value") is not None:
+        parts.append(f"Fear&Greed={fg.get('value')}({fg.get('classification') or 'n/a'})")
+    if rg and rg.get("regime"):
+        try:
+            parts.append(f"레짐={rg.get('regime')}(점수 {float(rg.get('score')):.2f})")
+        except (TypeError, ValueError):
+            parts.append(f"레짐={rg.get('regime')}")
+    if not parts:
+        return "시장지표: 데이터 없음."
+    return "시장지표: " + ", ".join(parts) + "."
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +402,7 @@ def register_indicator_resources(mcp, cache):
 
     @mcp.resource("market://indicators/fear-greed")
     async def get_fear_greed() -> Dict[str, Any]:
-        """[역할] Fear & Greed Index(시장 심리, 0-100). [호출 시점] 시장 심리 빠르게 파악 시. [선행 조건] 없음. [후속 추천] market://indicators/regime, market://indicators/context. [주의] Alternative.me API. TTL=300초. API 장애 시 캐시 사용.
+        """[역할] Fear & Greed Index(시장 심리, 0-100). [호출 시점] 시장 심리 빠르게 파악 시. [선행 조건] 없음. [후속 단계] market://indicators/regime, market://indicators/context. [주의] Alternative.me API. TTL=300초. API 장애 시 캐시 사용.
         [출력 스키마] ai_summary 래핑. full_data: value(int:0-100), classification(str:Extreme Fear|Fear|Neutral|Greed|Extreme Greed), adjustment{threshold_adj,position_mult,strategy_hint}, interpretation(str), _llm_summary(str)."""
         cache_key = "fear_greed"
         cached = cache.get(cache_key, ttl=CACHE_TTL_FEAR_GREED)
@@ -373,7 +415,7 @@ def register_indicator_resources(mcp, cache):
 
     @mcp.resource("market://indicators/regime")
     async def get_market_regime() -> Dict[str, Any]:
-        """[역할] 4-Layer 시장 레짐(Short/Mid/Long/SuperLong 레이어별 레짐/점수/변동성). [호출 시점] 다중 시간프레임 레짐 분석 시. [선행 조건] 없음. [후속 추천] market://indicators/context, market://global/summary. [주의] MarketAnalyzer 의존.
+        """[역할] 4-Layer 시장 레짐(Short/Mid/Long/SuperLong 레이어별 레짐/점수/변동성). [호출 시점] 다중 시간프레임 레짐 분석 시. [선행 조건] 없음. [후속 단계] market://indicators/context, market://global/summary. [주의] MarketAnalyzer 의존.
         [출력 스키마] ai_summary 래핑. full_data: score(float), regime(str), volatility(float), raw_score(float), details{sl,long,mid,short}, _llm_summary(str)."""
         cache_key = "market_regime"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)
@@ -386,7 +428,7 @@ def register_indicator_resources(mcp, cache):
 
     @mcp.resource("market://indicators/context")
     async def get_market_context() -> Dict[str, Any]:
-        """[역할] Fear&Greed + 4-Layer 레짐 결합 종합 시장 컨텍스트. [호출 시점] 시장 지표 한번에 확인 시. fear-greed+regime 2개 호출 대체. [선행 조건] 없음. [후속 추천] market://{market_id}/unified, market://all/summary. [주의] 한쪽 실패해도 나머지 반환.
+        """[역할] Fear&Greed + 4-Layer 레짐 결합 종합 시장 컨텍스트. [호출 시점] 시장 지표 한번에 확인 시. fear-greed+regime 2개 호출 대체. [선행 조건] 없음. [후속 단계] market://{market_id}/unified, market://all/summary. [주의] 한쪽 실패해도 나머지 반환.
         [출력 스키마] ai_summary 래핑. full_data: fear_greed{value,classification,adjustment{...}}, regime_analysis{score,regime,volatility,details{...}}, sentiment_regime_aligned(bool), alignment_note(str), _llm_summary(str)."""
         cache_key = "market_context"
         cached = cache.get(cache_key, ttl=CACHE_TTL_MARKET_STATUS)

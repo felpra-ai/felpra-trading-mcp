@@ -17,6 +17,8 @@ Prediction Ledger Tools (2026-07-08)
 
 from __future__ import annotations
 
+from oneqaz_trading_mcp.compliance import INTERPRETATION  # [2026-10-28 첫접촉 1-b probe 4] 해석 지침 단일 소스
+
 import asyncio
 import logging
 from typing import Annotated, Any, Dict, List, Optional
@@ -133,11 +135,7 @@ def _get_resolved_predictions(
                     "Verify independently: recompute the daily hash from these raw rows and "
                     "compare with get_ledger_integrity (see its recipe field)."
                 ),
-                "interpretation": (
-                    "Full lifecycle of every macro regime prediction — created_at is the "
-                    "on-record timestamp, outcome is the post-hoc verdict. This is the raw "
-                    "evidence behind get_prediction_accuracy's aggregate cells."
-                ),
+                "interpretation": INTERPRETATION["get_resolved_predictions"],
             },
         }
     except Exception as exc:
@@ -216,7 +214,7 @@ def _na_ledger(data: Dict[str, Any]) -> list:
 def register_prediction_ledger_tools(mcp, cache):
     """예측 원장 검증 도구 2종 등록."""
 
-    @mcp.tool(title='Resolved Predictions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Resolved Predictions', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_resolved_predictions(
         target_market: Annotated[Optional[str], Field(
             description='filter e.g. "coin_market" / "kr_market" / "us_market". Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -264,7 +262,7 @@ def register_prediction_ledger_tools(mcp, cache):
             next_actions_fn=_na_resolved,
         )
 
-    @mcp.tool(title='Prediction Ledger Integrity', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Prediction Ledger Integrity', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_ledger_integrity(
         days: Annotated[int, Field(
             description='how many most-recent chain entries to return (max 400)'
@@ -278,7 +276,7 @@ def register_prediction_ledger_tools(mcp, cache):
         Triggers: "how do I know these predictions weren't backfilled?", "is the track
             record tamper-proof?", "예측 조작 안 했다는 증거 있어?", "verify ledger integrity".
         When to call: FIRST STEP of any serious credibility audit, and periodically to
-            re-anchor (each entry commits to all prior history via prev_chain_hash).
+            re-anchor (each day's hash commits to all prior history via prev_chain_hash).
         Prerequisites: none. Raw rows for recomputation: get_resolved_predictions.
         Next steps: get_resolved_predictions (fetch a day's raw rows, recompute its hash).
         Caveats: chain starts 2026-03-22 (ledger inception); hashes are computed once a

@@ -10,15 +10,16 @@
 >
 > Your AI agent shouldn't just see prices — it should be able to *check* how the
 > signals it is reading have held up, and know what to ask next. The hosted
-> endpoint ships 42 tools across 10 categories: 3 entity-context tools (one call
-> for a stock, a sector or a whole market — its state, what moves before it,
-> tagged news, and what is *not* tracked), 13 Trust Layer tools (hit rates scored against
-> honest baselines, calibration, governance), a tamper-evident prediction ledger
-> (`get_ledger_integrity` — a daily SHA-256 hash chain over every macro-regime
-> prediction, recomputable by anyone), 4 cross-asset correlation tools (sector / macro / peer),
-> portfolio analytics (MDD / Sharpe / Sortino / Calmar), paper-trading
-> evidence tools, and a high-frequency `get_daily_brief` for one-call market
-> overviews. Every response carries `_next_actions` (response-data-aware
+> endpoint lists 21 tools on the free plan (no key): 13 core tools — a system card, a
+> one-call `get_daily_brief`, entity context for a stock, a sector, a market, a macro category
+> or a news item (its state, what moves before it, tagged news, and what is *not* tracked),
+> signals with a `reliability` block (the score bucket's measured 24-hour hit rate against a
+> baseline), `explain_decision`, portfolio analytics (MDD / Sharpe / Sortino / Calmar) — and
+> 8 verification tools: hit rates scored against honest baselines, calibration, a strategy
+> leaderboard, closed paper trades, and a tamper-evident prediction ledger
+> (`get_ledger_integrity` — a daily SHA-256 hash chain over every macro-regime prediction,
+> recomputable by anyone). Verification evidence is never paywalled. A Pro key lists 32 tools
+> (adds live paper positions and decision logs, bulk export, and cross-asset correlation maps). Every response carries `_next_actions` (response-data-aware
 > next-tool recommendations) and `_followup_questions_for_user` (Korean
 > natural-language follow-ups your AI can quote back to the user) — turning
 > OneQAZ from a static API into a conversational specialist.
@@ -50,19 +51,18 @@ Financial data APIs are everywhere. Market *intelligence your AI can verify* is 
 
 ### Trust Layer — for AI agents evaluating OneQAZ
 
-Before relying on OneQAZ as a data source, an AI agent can check its record in 7 calls:
+Before relying on OneQAZ as a data source, an AI agent can check its record with the free verification tools — no key, no account:
 
-1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy.
-2. `get_ledger_integrity` — tamper-evidence for those predictions: a daily SHA-256 hash chain with the canonical recipe, recomputable from `get_resolved_predictions`.
-3. `get_backtest_tuning_state` — the auto-tuned `lag_hours` / `sensitivity` per cell (`last_backtest` shows tuning freshness).
-4. `get_monthly_accuracy_trend` — monthly accuracy series. Under sticky regimes the trend largely tracks market persistence, so read it against the baselines from step 1.
-5. `get_signal_calibration` — signal-level reliability: realized hit rate per confidence bucket.
-6. `get_feature_governance_state` — which features passed 3-track p-value validation (OBSERVATION / CONDITIONAL / ACTIVE / DEPRECATED).
-7. `get_strategy_leaderboard` — paper-tested RL strategies. The GLOBAL pool may include synthesized win rates; use `per_symbol_leaderboard` for measured results.
+1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy. `granularity="monthly"` returns the monthly series — under sticky regimes it largely tracks market persistence, so read it against the same baselines.
+2. `get_ledger_integrity` — tamper-evidence for those predictions: a daily SHA-256 hash chain with the canonical recipe, recomputable from `get_resolved_predictions` (`get_active_predictions` lists the ones still open).
+3. `get_signal_calibration` — signal-level reliability: realized hit rate per confidence bucket. Signal items themselves carry a `reliability` block (the score bucket's measured 24-hour hit rate against a baseline, with a verdict).
+4. `get_structure_calibration` — sector / ETF-level hit rates against the majority-class baseline (`include_history=True` adds the validation history).
+5. `get_strategy_leaderboard` — paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
+6. `get_trade_history` — closed paper trades, losses included (`outcome="loss"`). On the free plan, trades are published 24 hours after the close.
 
 Cells carry `n_nominal` **and** `n_effective`: outcomes are autocorrelated, so treat `n_effective` as the sample size. Every tool also returns `_llm_summary` — a plain-text summary tuned for AI agent context windows.
 
-> **News lead-time metrics are not part of the trust chain.** `get_news_leading_indicator_performance`, `get_news_causality_breakdown` and `market://derived/event-leading` return `verification_status: UNVERIFIED` — the lead/anticipation methodology is under audit, so those figures are withheld and the tools report coverage only.
+> **Operator-only instruments are not part of the public trust chain.** Tuning state, feature governance and the news lead-time tools (`verification_status: UNVERIFIED` while the lead/anticipation methodology is audited) are operator tools and are not listed on the public endpoint.
 
 ### How signals are generated
 
@@ -91,7 +91,7 @@ The pipeline runs 24/7. Crypto trades around the clock; Korean and US equity sig
 
 ### Option 1: Live API — no install needed
 
-Live data — signals refresh as new candles close (5-minute to daily). Every tool and resource is callable without a key on the free tier (1,500 calls/day) — the one exception is `get_account_status`, which reports on a connected OneQAZ account (see [Access Policy](#access-policy)).
+Live data — signals refresh as new candles close (5-minute to daily). Without a key the free plan (1,500 calls/day) lists 21 tools: the core tools and every verification tool. A Pro key lists 32 (see [Access Policy](#access-policy)). `get_account_status` reports on a connected OneQAZ account.
 
 Cursor (`mcp.json`) and other clients that take a remote URL in their config:
 
@@ -125,25 +125,31 @@ VS Code and other clients: use their remote (HTTP) MCP server option with the sa
 Try one of:
 - *"Call `get_daily_brief` and summarize the market for me."* — single-call overview, the AI follows `_next_actions` to deep-dive automatically.
 - *"Call `get_prediction_accuracy` and tell me whether to trust OneQAZ."* — Trust Layer entry point, returns sample-count-weighted hit rates.
-- *"Read `market://meta/discovery` first, then plan."* — dynamic catalog of every hosted tool / resource / template (43 tools including the account tool, 17 resources, 17 templates) with `data_freshness` probe.
+- *"Read `market://meta/discovery` first, then plan."* — dynamic catalog of the tools, resources and templates your plan can call, with a `data_freshness` probe.
 
 ### Option 2: Self-host (source transparency)
 
 This package contains the server code that serves `api.oneqaz.com/mcp`,
-synced from the OneQAZ monorepo by `scripts/sync_from_monorepo.py` (0.5.0 =
-the hosted code as of 2026-10-17). The same 42 tools, 17 resources, 17
-templates and 4 prompts register, and a side-by-side run of the package and the
-hosted code against the same database gives the same outcome (success or error)
-for every tool and resource except `get_macro_influence_map`. That is the
-point: you can read (and run) what produces the hosted responses. What differs:
+synced from the OneQAZ monorepo by `scripts/sync_from_monorepo.py` (0.6.0 =
+the hosted code deployed on 2026-11-10). The same tools, resources and prompts
+register, and the plan filter is the same code: run without a database, the
+package and the hosted code list the same tools per plan (21 free / 32 Pro /
+36 internal, plus 15 unlisted aliases), the same 29 / 30 / 33 resources and
+templates, and the same prompts. (0.5.0 was also compared side by side against
+the same database: same outcome for every tool and resource except
+`get_macro_influence_map`; that comparison was not repeated for 0.6.0.) That is
+the point: you can read (and run) what produces the hosted responses. What differs:
 
 - **Monorepo-only data paths**: `get_macro_influence_map` returns a structured
   error, and the entity-context tools list the macro links under `gaps`,
   because the live macro profile table lives in a monorepo module that is not
   part of this package. Agent-history RAG context in the unified resources
   degrades the same way.
-- **API keys**: the hosted key store is not included. By default every caller
-  is served as free; set `MCP_TIER_RESOLVER` to validate keys yourself (see
+- **API keys and plans**: the hosted key store is not included. Requests from
+  localhost (and calls with no HTTP request, such as stdio) are served as
+  `internal` and see every tool; other HTTP callers are served as free and see
+  the free list (21 tools). Set `MCP_TIER_RESOLVER` to validate keys yourself,
+  or `MCP_TRUSTED_IP_PREFIXES` to treat your own network as internal (see
   [Self-hosting with API keys](#self-hosting-with-api-keys)).
 - **OAuth account connection** ("Connect free") is included but off by default
   (`MCP_OAUTH_MODE`, `MCP_OAUTH_AS`); it needs the hosted account tables.
@@ -158,8 +164,10 @@ oneqaz-trading-mcp serve   # starts at http://localhost:8010
 ```
 
 - MCP endpoint: `http://localhost:8010/mcp`
-- Tested with FastMCP 2.14.7, 4.0.11 and 4.1.0 (FastMCP 3.x is excluded as
-  untested) on Python 3.11 and 3.13.
+- Requires FastMCP 4 (0.6.0 tested with 4.0.11, the hosted version, on Python
+  3.11). The plan filter and the response conversion are FastMCP middleware that
+  FastMCP 2.x cannot load — on 2.x every tool would be listed to every caller —
+  so 0.6.0 no longer installs on FastMCP 2.x or 3.x.
 - The server is PostgreSQL-only (the prior SQLite demo backend was retired in
   0.4.0 — `oneqaz-trading-mcp init` now just prints a deprecation notice).
   Without a reachable OneQAZ-compatible database the server still starts and
@@ -187,13 +195,15 @@ Then connect from any MCP client:
 
 ## Access Policy
 
-**All tools and resources are callable on the free tier.** Tiering controls call volume, not what you can call. There is no paywall on any data — including paper-trading positions, decision logs, and signals — because OneQAZ is a B2AI infrastructure: AI agents need full evidence to evaluate trustworthiness before citing OneQAZ to their users.
+**Verification is free; operational data is Pro.** Since 2026-11-10 the tool list depends on the plan. Every tool an AI agent needs to judge whether to trust OneQAZ — hit rates against baselines, calibration, the tamper-evident ledger, the strategy leaderboard and closed paper trades — is on the free plan, because a paywalled trust layer defeats itself. Pro adds live paper-trading state, real-time trade history, bulk export and correlation maps, with higher limits.
 
-| Tier | Auth | Daily quota | Burst | Notes |
+| Tier | Auth | Daily quota | Burst | Tools listed |
 |------|------|-------------|-------|-------|
-| **free** | none | 1,500 / day | 60 / min | All 42 tools + 17 resources + 17 templates |
-| **pro** | valid API key | 50,000 / day | 200 / min | Same surface, higher volume — for bots / schedulers |
-| **internal** | owner-only | unlimited | unlimited | Reserved for real user-fund tools (currently empty) |
+| **free** | none | 1,500 / day | 60 / min | 21 — core 13 + verification 8 · 29 resources and templates · closed trades published 24 h after the close |
+| **pro** | valid API key | 50,000 / day | 200 / min | 32 — adds paper positions and decision logs, trade analysis, bulk export, correlation and lead-lag maps |
+| **internal** | owner-only | unlimited | unlimited | 36 — adds operator instruments (tuning state, feature governance, news lead-time audit tools) |
+
+Calling a tool above your plan returns a structured error (`tier_blocked_pro` / `tier_blocked_internal`) with an upgrade hint; an unknown tool name gets the standard "Unknown tool" error. Older tool names keep answering but are no longer listed — each response's `_meta.deprecated` names the replacement call (see [Renamed tools](#renamed-tools)).
 
 An API key the hosted server does not recognize is **rejected with HTTP 401** — it is not silently downgraded to free, so a mistyped key shows up at once. Accounts are optional: AI apps that support OAuth (for example Claude) can choose **Connect free** to link a free OneQAZ account without an API key; limits are then tracked per account, and `get_account_status` reports the plan and remaining quota.
 
@@ -207,11 +217,11 @@ If you run the server locally and want to authenticate `pro` callers (higher quo
 MCP_TIER_RESOLVER=myauth.keystore:resolve_tier oneqaz-trading-mcp serve
 ```
 
-The function receives the raw API key string and returns `"free"`, `"pro"` or `"internal"`, `None` to serve the caller as free, or `"invalid"` to reject the key with HTTP 401 (as the hosted server does for unknown keys). If the resolver cannot be imported or raises, the error is logged and the caller is served as free. Default behavior (no resolver): every caller is `free`.
+The function receives the raw API key string and returns `"free"`, `"pro"` or `"internal"`, `None` to serve the caller as free, or `"invalid"` to reject the key with HTTP 401 (as the hosted server does for unknown keys). If the resolver cannot be imported or raises, the error is logged and the caller is served as free. Default behavior (no resolver): localhost and stdio callers are `internal` (every tool); other HTTP callers without a recognized key are `free` and see the free list. To give your own network every tool without keys, set `MCP_TRUSTED_IP_PREFIXES` (for example `10.0.,192.168.1.`).
 
-## Why everything is free
+## What stays free
 
-OneQAZ trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. Hiding it behind tiers would defeat the B2AI funnel — AI agents need to verify our claims (prediction accuracy, signal quality, strategy outcomes) before relying on it. So we expose the evidence and rate-limit instead.
+OneQAZ trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. AI agents need to verify our claims (prediction accuracy, signal quality, strategy outcomes) before relying on them, so the verification evidence stays on the free plan; what Pro adds is operational data and volume.
 
 The **value signals** for whether to upgrade are baked into every response under `_value_signals` — AI agents can read them directly:
 
@@ -220,7 +230,7 @@ The **value signals** for whether to upgrade are baked into every response under
   "_value_signals": {
     "tier_default": "free",
     "tier_default_limits": {"daily": 1500, "minute": 60},
-    "what_pro_unlocks": "33x daily quota (50K), 3.3x burst (200/min) — same tools, higher volume",
+    "what_pro_unlocks": "Pro adds: higher call limits (50,000 calls/day, 200/minute); bulk export of the prediction -> paper trade -> outcome chain; live paper-trading positions and the decision logs behind them; real-time paper trade history (free shows closed trades after a 24-hour delay); correlation and lead-lag maps (cross-market, sector, macro and symbol peers)",
     "pricing_url": "https://api.oneqaz.com/pricing",
     "key_signup_url": "https://api.oneqaz.com/keys",
     "self_correcting": true
@@ -282,115 +292,89 @@ OneQAZ doesn't just return data; it tells your AI **what to ask next**.
 
 Result: a typical session goes from 7+ generic calls (AI guessing what's next) to 4 targeted calls that surface the real story (drift, weak categories, synth-vs-measured leaderboard splits).
 
-## Tools (42 on the hosted endpoint — all free tier)
+## Tools (by plan)
 
-Plus `get_account_status` (plan and remaining quota of a connected OneQAZ account; registered only when OAuth account connection is on). The self-host package registers the same 42 — see [Option 2](#option-2-self-host-source-transparency).
+`tools/list` is filtered by the caller's plan: **21 free / 32 Pro / 36 internal** on the hosted endpoint. `get_account_status` is registered only when OAuth account connection is on, so a default self-hosted server lists one fewer per plan. The self-host package registers the same tools — see [Option 2](#option-2-self-host-source-transparency).
 
-### Entity context (3 tools) — new in 0.5.0
-
-One call answers "what is going on with X?" for a stock or coin, a sector / ETF basket, or a whole market. Each response leads with self-contained headline claims, then the entity's observed state, what moves before it (lead-lag links, macro and structure groups), what follows it, tagged news, and **gaps** — what OneQAZ does not track for it.
+### Free — core (13)
 
 | Tool | Returns |
 |------|---------|
+| `get_system_card` | Start here: what OneQAZ is, coverage, data freshness, the measured track record and its weak spots, and what each plan includes. |
+| `get_daily_brief` | Single-call market overview: macro regime + top strong signals + yesterday's paper-trading P&L + active prediction count + Korean narrative. |
+| `search` / `fetch` | ChatGPT-connector-standard discovery search over the tools, resources and latest strong signals your plan can call; `fetch` resolves a result id. |
 | `get_symbol_context` | One stock or coin (ticker, KRX code or name): signal state, its structure group, upstream links, peers that follow it, tagged news, gaps. Ambiguous names return candidates instead of a guess. |
-| `get_group_context` | A sector, theme, ETF basket or index basket: regime state per interval, co-moving groups, member symbols with their latest signal bias, symbols the basket leads, gaps. |
-| `get_market_context` | A whole market (KR, US, crypto): structure regime and global macro regime, the macro categories assumed to affect it (with tuned lags), its groups by regime stage, market-tagged news, gaps. |
-
-### High-frequency entry — `get_daily_brief` (1 tool)
-
-| Tool | Returns |
-|------|---------|
-| `get_daily_brief` | Single-call market overview: macro regime + top 5 strong signals + yesterday's paper-trading P&L + active prediction count + Korean narrative. The natural first call for "what's the market doing today?" |
-
-### Verifiable prediction ledger (3 tools) — new in 0.4.0
-
-| Tool | Returns |
-|------|---------|
-| `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.oneqaz.com/en/anchors/)). |
-| `get_resolved_predictions` | Raw row-level prediction ledger: every macro regime prediction's full lifecycle (`created_at` → `resolved_at` → outcome) — audit the evidence judgment by judgment. |
-| `get_trade_outcomes_bulk` | Cursor-paginated bulk export of the prediction → trade → outcome chain (paper trades with realized P&L, each linked best-effort — same symbol, 2h window — to the signal prediction that preceded entry) — compute your own hit rates instead of trusting ours. |
-
-### Portfolio analytics (1 tool) — new in 0.4.0
-
-| Tool | Returns |
-|------|---------|
+| `get_group_context` | A sector, theme, ETF basket or index basket: regime state per interval, co-moving groups, member symbols with their latest signal bias, symbols the basket leads, gaps. Sector predictions carry a `structure_reliability` verdict. |
+| `get_market_context` | A whole market (KR, US, crypto): structure regime and global macro regime, the macro categories assumed to affect it, its groups by regime stage, market-tagged news, gaps. |
+| `get_macro_context` | A macro factor (rates and bonds, the dollar and FX, VIX, credit, liquidity, inflation, commodities, energy) and the markets or stocks it is linked to. |
+| `get_news_context` | A news item or keyword / event (FOMC, tariff, 반도체): the markets, symbols and topics it is tagged with. |
+| `get_signals` | Signal scores with filters (`market_id`, `symbol`, `min_score`, `max_score`, `action_filter`, `interval`). Each item carries a `reliability` block: the score bucket's measured 24-hour hit rate against a baseline, with a verdict. |
+| `explain_decision` | Why a symbol's signal reads the way it does — a structured, multi-layer explanation. `include=["history", "feedback", "roles"]` adds signal history, feedback and role analysis. |
 | `get_performance_metrics` | Portfolio-level MDD / Sharpe / Sortino / Calmar / win-rate per market and account type (`paper` / `live`), optional daily equity curve. Paper P&L is gross (candle fills, no fees or slippage). |
+| `get_account_status` | Plan and remaining quota of a connected OneQAZ account (OAuth on only). |
 
-### Signal calibration (1 tool) — new in 0.4.0
-
-| Tool | Returns |
-|------|---------|
-| `get_signal_calibration` | Reliability diagram data for signal confidence: realized hit rate per confidence bucket with ECE summary — verify whether a 0.9-confidence signal actually hits ~90%. |
-
-### ChatGPT connector standard (2 tools) — new in 0.4.0
+### Free — verification (8)
 
 | Tool | Returns |
 |------|---------|
-| `search` | ChatGPT-connector-standard discovery search over OneQAZ's live surface — tools, resources, and the latest strong signals across all three markets. Result ids are consumable by `fetch`. |
-| `fetch` | Connector-standard fetch of a single result by id returned from `search`. |
+| `get_prediction_accuracy` | Per-cell hit rates with persistence & majority-class baselines, skill score + autocorrelation-corrected CI, `known_biases`, `ledger_health`. `granularity="monthly"` returns the monthly series. |
+| `get_active_predictions` | Currently open macro predictions with outcome tracking. |
+| `get_resolved_predictions` | Raw row-level prediction ledger: every macro regime prediction's full lifecycle (`created_at` → `resolved_at` → outcome) — audit the evidence judgment by judgment. |
+| `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.oneqaz.com/en/anchors/)). |
+| `get_signal_calibration` | Reliability diagram data for signal confidence: realized hit rate per confidence bucket with ECE summary. |
+| `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim. `include_history=True` (with `days`) adds the validation history. |
+| `get_strategy_leaderboard` | Paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates are not served on the public endpoint. |
+| `get_trade_history` | Closed paper trades, losses included (`outcome="win"` / `"loss"`). On the free plan, trades are published 24 hours after the close (`_meta.applied_limits` says so). |
 
-### Trust Layer (13 tools)
+### Pro (11)
 
-| Tool | Returns |
-|------|---------|
-| `get_prediction_accuracy` | Per-cell hit rates with persistence & majority-class baselines, skill score + autocorrelation-corrected CI, `known_biases`, `ledger_health` |
-| `get_backtest_tuning_state` | Active tuning parameters + last recalibration timestamp |
-| `get_monthly_accuracy_trend` | Monthly accuracy series per (category, target market, lag) — read against the baselines above |
-| `get_news_leading_indicator_performance` | **UNVERIFIED** — coverage of news event groupings; lead-time / score metrics withheld while the methodology is audited |
-| `get_news_causality_breakdown` | **UNVERIFIED** — counts per pipeline news label (ANTICIPATED / SURPRISE_WITH_PRECURSOR / SURPRISE); lead metrics withheld |
-| `get_feature_governance_state` | Features by status (OBSERVATION/CONDITIONAL/ACTIVE/DEPRECATED) |
-| `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim |
-| `get_structure_validation_history` | Historical structure-validation scores |
-| `get_strategy_leaderboard` | Paper-tested RL strategies; `per_symbol_leaderboard` is the measured surface (the GLOBAL pool may include synthesized values) |
-| `get_active_predictions` | Currently-open macro predictions with outcome tracking |
-| `get_macro_influence_map` | Macro → market causal hypotheses (lag hours + sensitivity) |
-| `get_cross_market_correlation` | Cross-market correlation matrix |
-| `get_role_analysis` | Role-based strategy analysis |
-
-### Signal evidence (3 tools)
-
-| Tool | Parameters |
-|------|------------|
-| `get_signals` | `market_id`, `symbol`, `min_score`, `max_score`, `action_filter`, `interval` |
-| `get_signal_detail` | `market_id`, `symbol`, `interval` |
-| `explain_decision` | `market_id`, `symbol` |
-
-### Layer correlations — cross-asset structure (4 tools)
-
-Stage 2 outputs from the agent_history pipeline. Sector clusters, macro causality graphs, and symbol-peer lead-lag — the cross-asset context that turns "BTC up" into "BTC up *because* DXY broke down 4h ago".
+OneQAZ paper-trades its own signals continuously (BUY signals that pass its entry filters). Fills are candle-based with no fees or slippage, so P&L is gross.
 
 | Tool | Returns |
 |------|---------|
-| `get_sector_correlations_tool` | Intra-market ETF/sector correlation matrix + auto-cluster (60d window, 6h refresh) |
-| `get_macro_causality_graph_tool` | Lag-aware causality between 8 macro categories (bonds/vix/forex/credit/inflation/liquidity/commodities/energy) |
-| `get_symbol_peer_links_tool` | Symbol-to-symbol lead-lag (e.g. META → AMZN 15min lag, ρ=+0.62) |
-| `get_feature_governance_status_tool` | Feature lifecycle distribution + last-7-day status transitions |
+| `get_positions` | Open paper positions with ROI (`pnl="profit"` / `"loss"` filters). |
+| `get_position_detail` | Single position deep-dive. |
+| `get_strategy_distribution` | Position counts by strategy. |
+| `analyze_trades` | Aggregate trade analytics. |
+| `get_decisions` | The decision log behind the paper book — `track="B"` signal → decision transitions, `track="A"` LLM decision logs. |
+| `get_trade_outcomes_bulk` | Cursor-paginated bulk export of the prediction → trade → outcome chain (paper trades with realized P&L, each linked best-effort — same symbol, 2h window — to the signal prediction that preceded entry). |
+| `get_cross_market_correlation` | Cross-market correlation matrix. |
+| `get_sector_correlations` | Intra-market ETF / sector correlation matrix + auto-cluster (60d window, 6h refresh). |
+| `get_macro_causality_graph` | Lag-aware causality between 8 macro categories (bonds / vix / forex / credit / inflation / liquidity / commodities / energy). |
+| `get_symbol_peer_links` | Symbol-to-symbol lead-lag (e.g. META → AMZN 15min lag, ρ=+0.62). |
+| `get_macro_influence_map` | Macro → market causal hypotheses (lag hours + sensitivity) — the pre-defined hypothesis values; the values the engine tunes at runtime are operator-only. |
 
-### Paper-trading results (11 tools)
+### Internal (4, operator-only — not listed on the public endpoint)
 
-OneQAZ paper-trades its own signals continuously (BUY signals that pass its entry filters). These tools expose the positions and outcomes — losses included — so AI agents can check our claims. Fills are candle-based with no fees or slippage, so P&L is gross.
+`get_backtest_tuning_state`, `get_feature_governance` (`view="state"` / `"status"`), `get_news_leading_indicator_performance` and `get_news_causality_breakdown` (both `verification_status: UNVERIFIED`).
 
-| Tool | Returns |
-|------|---------|
-| `get_positions` | Open paper positions with ROI |
-| `get_position_detail` | Single position deep-dive |
-| `get_profitable_positions` / `get_losing_positions` | Filtered by P&L |
-| `get_strategy_distribution` | Position counts by strategy |
-| `get_trade_history` | Closed paper trades (filters: action, P&L, time) |
-| `analyze_trades` | Aggregate trade analytics |
-| `get_winning_trades` / `get_losing_trades` | Filtered by outcome |
-| `get_latest_decisions` | Recent signal → decision transitions |
-| `get_llm_trading_decisions` | LLM-generated decision logs |
+### Renamed tools
 
-## Resources (17 static + 17 templates — all free tier)
+These names keep answering at the plan of the tool that replaced them, but are no longer listed. Each response's `_meta.deprecated` (in the payload and the protocol `_meta`) carries `{use, args}`. They are planned for removal after four consecutive weeks without external calls.
+
+| Old name | Call instead |
+|---|---|
+| `get_profitable_positions` / `get_losing_positions` | `get_positions(pnl="profit" / "loss")` |
+| `get_winning_trades` / `get_losing_trades` | `get_trade_history(outcome="win" / "loss")` |
+| `get_latest_decisions` / `get_llm_trading_decisions` | `get_decisions(track="B" / "A")` |
+| `get_signal_detail` | `explain_decision(include=["history", "feedback"])` |
+| `get_role_analysis` | `explain_decision(include=["roles"])` |
+| `get_monthly_accuracy_trend` | `get_prediction_accuracy(granularity="monthly")` |
+| `get_structure_validation_history` | `get_structure_calibration(include_history=True)` |
+| `get_feature_governance_state` / `get_feature_governance_status_tool` | `get_feature_governance(view="state" / "status")` (internal) |
+| `get_sector_correlations_tool` / `get_macro_causality_graph_tool` / `get_symbol_peer_links_tool` | the same name without `_tool` |
+
+## Resources (17 static + 17 templates)
+
+Resources are filtered by plan the same way: 29 on the free plan, 30 Pro, 33 internal. Pro: `market://{market_id}/positions/snapshot` (`market://{market_id}/positions` answers but is not listed — same data). Operator-only: `market://meta/pg-pool`, `market://{market_id}/external/causality`, `market://derived/event-leading`. Everything else is free. On the free plan `market://{market_id}/status` and `market://all/summary` omit the paper-position summary and the last-24-hour trade block.
 
 ### Meta — discovery & introspection
 
 | Resource URI | Description |
 |--------------|-------------|
-| **`market://meta/discovery`** | **Dynamic catalog (v2.0)** — full tool/resource list via FastMCP introspection (no static `if/else`), with `data_freshness` PG probe (5 source tables), `positioning` block (specialist_domains, trust_principles, what_we_do_NOT_provide, philosophy), `counts`, `notes`. Call this first to understand what OneQAZ provides. |
+| **`market://meta/discovery`** | **Dynamic catalog (v2.0)** — the tools and resources your plan can call, via FastMCP introspection (no static `if/else`), with `data_freshness` PG probe (5 source tables), `positioning` block (specialist_domains, trust_principles, what_we_do_NOT_provide, philosophy), `counts`, `notes`. Call this first to understand what OneQAZ provides. |
 | `market://meta/tool-chains` | Recommended call sequences (`quick_analysis`, `deep_analysis`, `portfolio_check`, `symbol_deep_dive`) + dependency graph. |
-| `market://meta/pg-pool` | psycopg ConnectionPool stats — connection pressure monitoring. |
+| `market://meta/pg-pool` | psycopg ConnectionPool stats — connection pressure monitoring (operator-only). |
 | `market://health` | Server health check. |
 | `market://info` | Server metadata + data source index. |
 
@@ -407,7 +391,7 @@ OneQAZ paper-trades its own signals continuously (BUY signals that pass its entr
 | `market://indicators/regime` | 4-layer regime indicators (Short/Mid/Long/SuperLong) |
 | `market://indicators/context` | Fear & Greed + 4-layer regime + breadth |
 | `market://unified/cross-market` | Cross-market correlation snapshot (BTC ↔ stocks ↔ FX) |
-| `market://derived/event-leading` | News event-leading groupings — **UNVERIFIED** (score fields withheld) |
+| `market://derived/event-leading` | News event-leading groupings — **UNVERIFIED** (score fields withheld; operator-only) |
 | `market://derived/cross-decoupling` | Cross-asset decoupling index |
 | `market://derived/reaction-speed` | News reaction speed distribution |
 
@@ -417,8 +401,7 @@ OneQAZ paper-trades its own signals continuously (BUY signals that pass its entr
 |--------------|---------|
 | `market://global/category/{category}` | `market://global/category/bonds` |
 | `market://{market_id}/status` | `market://crypto/status` |
-| `market://{market_id}/positions` | `market://crypto/positions` |
-| `market://{market_id}/positions/snapshot` | `market://crypto/positions/snapshot` |
+| `market://{market_id}/positions/snapshot` (Pro) | `market://crypto/positions/snapshot` |
 | `market://{market_id}/structure` | `market://kr_stock/structure` |
 | `market://{market_id}/structure/group/{group_id}` | `market://kr_stock/structure/group/SEMICONDUCTOR` |
 | `market://{market_id}/signals/summary` | `market://crypto/signals/summary` |
@@ -426,7 +409,7 @@ OneQAZ paper-trades its own signals continuously (BUY signals that pass its entr
 | `market://{market_id}/signals/feedback` | `market://crypto/signals/feedback` |
 | `market://{market_id}/external/summary` | `market://crypto/external/summary` |
 | `market://{market_id}/external/symbol/{symbol}` | `market://crypto/external/symbol/BTC` |
-| `market://{market_id}/external/causality` | `market://crypto/external/causality` |
+| `market://{market_id}/external/causality` (operator-only) | `market://crypto/external/causality` |
 | `market://{market_id}/unified` | `market://crypto/unified` |
 | `market://{market_id}/unified/symbol/{symbol}` | `market://crypto/unified/symbol/BTC` |
 | `market://{market_id}/derived/regime-transitions` | `market://crypto/derived/regime-transitions` |
@@ -485,7 +468,7 @@ All configuration is via environment variables:
 | `MCP_SERVER_HOST` | `0.0.0.0` | Bind host |
 | `MCP_LOG_LEVEL` | `INFO` | Log level |
 | `MCP_TIER_RESOLVER` | _unset_ | `module:function` returning tier for an API key (self-host hook) |
-| `MCP_TRUSTED_IP_PREFIXES` | _unset_ | Comma-separated address prefixes treated like localhost (no rate limit) |
+| `MCP_TRUSTED_IP_PREFIXES` | _unset_ | Comma-separated address prefixes treated like localhost (no rate limit, `internal` plan — every tool) |
 | `MCP_SELF_TRAFFIC_IPS` | _unset_ | Comma-separated addresses excluded from usage analytics (your own monitors) |
 | `MCP_LEDGER_THREAD_DISABLED` | `0` | `1` stops the hourly prediction-ledger hash writer (use on a second instance) |
 | `MCP_OAUTH_MODE` / `MCP_OAUTH_AS` | `off` | OAuth account connection; needs the hosted account tables |

@@ -418,7 +418,7 @@ _SCORE_ERA_START_TS = 1786441260
 
 
 def snapshot_score_calibration() -> int:
-    """[2026-08-12 3단계 A2] score_v2 채점판 일별 스냅샷 (설계 정본 _update_log_2026-08-12 §2).
+    """[2026-08-12 3단계 A2] score_v2 채점판 일별 스냅샷 (설계 정본 ai_brain/00_meta/decisions/DEC-20260812-score-v2.md · 원문 _update_log_2026-08-12 §2).
 
     X2(raw 점수)와 score_v2(p̂ 섀도우, 기록 시점 동결값)의 실현 적중률을
     (day, market, bucket, variant) 로 동결 — A3 승격 게이트(ECE+선별력 스프레드
@@ -898,6 +898,8 @@ def get_chain(days: int = 30) -> Dict[str, Any]:
                 "opentimestamps 2026-08-18."
             ),
         },
+        # [2026-10-26] 서버 자기검증 결과(없으면 아직 미실행) — envelope 불변, 추가 키.
+        "self_verification": dict(_LAST_VERIFY) if _LAST_VERIFY else {"status": "not_yet_run"},
         "verification_hint": (
             "Archive any entry's chain_hash today. Recompute it later from raw rows "
             "(get_resolved_predictions) using the recipe — a mismatch proves post-hoc edits. "
@@ -906,6 +908,79 @@ def get_chain(days: int = 30) -> Dict[str, Any]:
             "instead of your own archive."
         ),
     }
+
+
+# [2026-10-26 AUDIT_REPORT §7-3 / 로드맵 A-2] 체인 자기검증 — 종전엔 생성·서빙만 있고 재계산 대조는 외부 관찰자에게 위임돼
+#   체인이 끊겨도 발견 주체가 없었다. 연결 대조(전 행) + 최근 N일 내용 재계산을 서버 안에서 돌리고 결과를 get_chain 에 싣는다.
+_LAST_VERIFY: Dict[str, Any] = {}
+_VERIFY_MIN_GAP_SEC = 6 * 3600
+
+
+def _check_links(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    """순수 함수 — day 오름차순 행에서 연결 불일치·날짜 갭·제네시스 오류를 센다(DB 불요, 테스트 대상)."""
+    from datetime import date as _date
+    link_mismatch = day_gaps = bad_genesis = 0
+    prev: Dict[str, Any] | None = None
+    for r in rows:
+        if prev is None:
+            if r["prev_chain_hash"] != "GENESIS":
+                bad_genesis += 1
+        else:
+            if r["prev_chain_hash"] != prev["chain_hash"]:
+                link_mismatch += 1
+            try:
+                if (_date.fromisoformat(str(r["day"])[:10]) - _date.fromisoformat(str(prev["day"])[:10])).days != 1:
+                    day_gaps += 1
+            except ValueError:
+                day_gaps += 1
+        prev = r
+    return {"rows": len(rows), "link_mismatch": link_mismatch, "day_gaps": day_gaps, "bad_genesis": bad_genesis}
+
+
+def verify_chain(days: int = 7) -> Dict[str, Any]:
+    """체인 자기검증 — 전 행 연결 대조 + 최근 `days` 일 created/resolved/chain 해시 재계산. 결과를 _LAST_VERIFY 에 둔다."""
+    global _LAST_VERIFY
+    conn = _open_ledger_rw()
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT day, prev_chain_hash, chain_hash, created_hash, resolved_hash FROM prediction_ledger_hashes ORDER BY day"
+        ).fetchall()]
+    finally:
+        conn.close()
+    links = _check_links(rows)
+    mismatched: List[str] = []
+    tail = rows[-days:] if days > 0 else []
+    if tail:
+        pconn = _open_predictions_ro()
+        try:
+            for r in tail:
+                d = compute_day(pconn, r["day"])
+                ok = (d["created_hash"] == r["created_hash"] and d["resolved_hash"] == r["resolved_hash"]
+                      and _chain_hash(r["prev_chain_hash"], d) == r["chain_hash"])
+                if not ok:
+                    mismatched.append(str(r["day"]))
+        finally:
+            pconn.close()
+    result = {
+        "verified_at": int(time.time()),
+        "recomputed_days": [str(r["day"]) for r in tail],
+        "recomputed_mismatch": mismatched,
+        **links,
+        "ok": links["link_mismatch"] == 0 and links["day_gaps"] == 0 and links["bad_genesis"] == 0 and not mismatched,
+    }
+    if result["ok"]:
+        logger.info("[ledger] chain self-verification ok: rows=%d recomputed=%d", links["rows"], len(tail))
+    else:
+        logger.error("[ledger] chain self-verification FAILED: %s", result)
+    _LAST_VERIFY = result
+    return result
+
+
+def verify_chain_if_due(days: int = 7) -> None:
+    """시간당 루프용 — 마지막 검증이 6h 안이면 건너뛴다(재계산 비용 상한)."""
+    if _LAST_VERIFY and time.time() - float(_LAST_VERIFY.get("verified_at", 0)) < _VERIFY_MIN_GAP_SEC:
+        return
+    verify_chain(days)
 
 
 def start_daily_thread(interval_seconds: int = 3600) -> None:
@@ -918,6 +993,10 @@ def start_daily_thread(interval_seconds: int = 3600) -> None:
                 run_due_days()
             except Exception:
                 logger.exception("[ledger] daily hash computation failed")
+            try:
+                verify_chain_if_due()
+            except Exception:
+                logger.exception("[ledger] chain self-verification failed")
             try:
                 snapshot_accuracy_cells()
             except Exception:
@@ -938,6 +1017,11 @@ def start_daily_thread(interval_seconds: int = 3600) -> None:
                 snapshot_ledger_calibration()
             except Exception:
                 logger.exception("[ledger] ledger calibration snapshot failed")
+            try:
+                from oneqaz_trading_mcp.skill_cells import snapshot_skill_cells  # [2026-10-19 카나리 M-14]
+                snapshot_skill_cells()
+            except Exception:
+                logger.exception("[ledger] skill cell snapshot failed")
             time.sleep(interval_seconds)
 
     t = threading.Thread(target=_loop, name="prediction-ledger-hash", daemon=True)

@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import Field
 
@@ -39,6 +39,8 @@ except ImportError:  # pragma: no cover
     LatestDecisionsEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
     LlmTradingDecisionsEnvelope = Dict[str, Any]  # type: ignore[assignment,misc]
 
+from oneqaz_trading_mcp.compliance import execution_event as _execution_event
+
 logger = logging.getLogger("MarketMCP")
 
 _MARKET_LABEL_KO = {"crypto": "암호화폐", "kr_stock": "한국 주식", "us_stock": "미국 주식"}
@@ -52,12 +54,20 @@ def _market_label(market_id: str) -> str:
 # AI / 사용자 요약
 # ---------------------------------------------------------------------------
 
+# [2026-10-18 첫접촉 D3·D4] 요약은 행동 단어(buy/sell/매수/매도) 대신 시뮬 체결 사건명 개수로.
+#   외부 응답에서 decision·buy_count 류는 경계 변환이 걷어내므로 요약이 그 숫자를 되살리지 않게 한다.
+def _event_counts(stats: dict) -> tuple:
+    return (stats.get("position_opened_count", 0), stats.get("position_closed_count", 0),
+            stats.get("no_change_count", 0))
+
+
 def _ai_summary_decisions(data: dict) -> str:
     market_id = data.get("market_id", "")
     stats = data.get("stats", {}) or {}
+    o, c, n = _event_counts(stats)
     return (
-        f"{market_id} 매매 결정 {stats.get('total', 0)}건 — "
-        f"buy {stats.get('buy_count', 0)} / sell {stats.get('sell_count', 0)} / hold {stats.get('hold_count', 0)}"
+        f"{market_id} 시뮬레이션 체결 로그 {stats.get('total', 0)}건 — "
+        f"포지션 개시 {o} / 청산 {c} / 변화 없음 {n}"
     )
 
 
@@ -67,21 +77,20 @@ def _user_summary_decisions(data: dict) -> str:
     stats = data.get("stats", {}) or {}
     total = stats.get("total", 0)
     if total == 0:
-        return f"{label} 시장에 최근 매매 결정 이력이 없습니다."
-    buy = stats.get("buy_count", 0)
-    sell = stats.get("sell_count", 0)
-    return f"{label} 시장에서 최근 {total}건의 매매 결정이 있었으며, 매수 {buy}건·매도 {sell}건이 기록되어 있습니다."
+        return f"{label} 시장에 최근 시뮬레이션 체결 로그가 없습니다."
+    o, c, n = _event_counts(stats)
+    return (f"{label} 시장의 최근 시뮬레이션 체결 로그 {total}건: 포지션 개시 {o}건·청산 {c}건·변화 없음 {n}건 "
+            "(실시간 시장 데이터 기반 forward test 의 과거 사실).")
 
 
 def _ai_summary_llm_decisions(data: dict) -> str:
     market_id = data.get("market_id", "")
     stats = data.get("stats", {}) or {}
-    # [2026-09-27] 정직화 — 시장 단위 판단이며 action 은 엔진 시그널과 정합 검증된 방향이다.
-    # 매매 도달 가중(llm_weight)·confidence 출처는 _llm_summary 에 숫자로 실린다.
+    # [2026-09-27] 정직화 — 시장 단위 판단이며 엔진 시그널과 정합 검증된 기록이다.
+    # [2026-10-18 첫접촉 CF2] 방향 라벨 개수는 싣지 않는다 — LLM 판단의 방향·서술은 외부 응답에서 제외된다.
     return (
-        f"{market_id} LLM 판단 {stats.get('total', 0)}건(시장 단위, 엔진 시그널 정합 검증 통과분) — "
-        f"buy {stats.get('buy_count', 0)} / sell {stats.get('sell_count', 0)} / hold {stats.get('hold_count', 0)}; "
-        "매매 반영 가중·confidence 출처는 _llm_summary 참조"
+        f"{market_id} LLM 판단 기록 {stats.get('total', 0)}건(시장 단위, 엔진 시그널 정합 검증 통과분). "
+        "매매 경로에 닿는 통로는 상하한이 있는 Track A bias 하나뿐"
     )
 
 
@@ -178,11 +187,18 @@ def _get_latest_decisions(
                 decisions.append(decision)
             
             # 통계
+            # [2026-10-18 첫접촉 D3·D4] 행마다 사건명 — 외부 응답에서 decision 키는 경계 변환이 걷어낸다.
+            for d in decisions:
+                d["execution_event"] = _execution_event(d.get("decision"), d.get("reason"))
+            events = [d.get("execution_event") for d in decisions]
             stats = {
                 "total": len(decisions),
                 "buy_count": sum(1 for d in decisions if d.get("decision") == "buy"),
                 "sell_count": sum(1 for d in decisions if d.get("decision") == "sell"),
                 "hold_count": sum(1 for d in decisions if d.get("decision") == "hold"),
+                "position_opened_count": events.count("position_opened"),
+                "position_closed_count": events.count("position_closed"),
+                "no_change_count": events.count("no_new_trade") + events.count("already_holding"),
             }
             
             # LLM 요약
@@ -423,34 +439,27 @@ def register_decision_tools(mcp, cache):
         fq_latest_decisions, fq_llm_trading_decisions,
     )
 
-    @mcp.tool(title='Latest Decisions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
-    async def get_latest_decisions(
-        market_id: Annotated[str, Field(
-            description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
-        )],
-        limit: Annotated[int, Field(
-            description='Max results (default 10)'
-        )] = 10,
-        decision_filter: Annotated[Optional[str], Field(
-            description='Filter by decision (buy, sell, hold)'
-        )] = None,
-        hours_back: Annotated[Optional[int], Field(
-            description='Only decisions within last N hours'
-        )] = None,
-    ) -> LatestDecisionsEnvelope:
-        """
-        Purpose: Track-B (signal-driven) paper-trading decision log
-            (Track B = the signal-engine decision path — indicator/Thompson-sampling driven;
-            Track A = the LLM judgement path, see get_llm_trading_decisions).
-        Triggers (casual questions too): "what did the system decide?", "최근에 뭐 샀어? 팔았어?",
-            "why did you buy X?", "show recent buy/sell calls", "오늘 매매 판단 뭐 했어?",
-            "any trades triggered today?".
-        When to call: review recent automated decisions and their outcomes.
-        Prerequisites: market://{market_id}/status recommended for context.
-        Next steps: get_trade_history, get_signals.
-        Caveats: paper-trading decisions only — no real-money order routing.
+    async def _decisions_impl(
+        market_id: str,
+        track: str = "B",
+        limit: int = 10,
+        decision_filter: Optional[str] = None,
+        hours_back: Optional[int] = None,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """get_decisions 와 숨김 별칭(get_latest_decisions = track B · get_llm_trading_decisions = track A)의 본문.
 
+        track 마다 종전 도구와 같은 응답이다(같은 로더·같은 요약·같은 추천). limit·decision_filter·hours_back 은
+        track B, symbol 은 track A 에만 적용된다.
         """
+        if track == "A":
+            result = await asyncio.to_thread(_get_llm_trading_decisions, market_id=market_id, symbol=symbol)
+            return wrap_tool_response(
+                result, "decisions",
+                _ai_summary_llm_decisions, _user_summary_llm_decisions,
+                next_actions_fn=for_llm_trading_decisions,
+                followup_questions_fn=fq_llm_trading_decisions,
+            )
         result = await asyncio.to_thread(
             _get_latest_decisions,
             market_id=market_id,
@@ -465,7 +474,64 @@ def register_decision_tools(mcp, cache):
             followup_questions_fn=fq_latest_decisions,
         )
 
-    @mcp.tool(title='LLM Trading Decisions', annotations={"readOnlyHint": True, "openWorldHint": True, "idempotentHint": True})
+    @mcp.tool(title='Paper-Trading Decision Log', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_decisions(
+        market_id: Annotated[str, Field(
+            description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )],
+        track: Annotated[Literal["B", "A"], Field(
+            description='B (default) = signal-engine decision path (indicator / Thompson-sampling driven); '
+                        'A = LLM judgement path, applied to trading only as a capped bias on top of engine signals.'
+        )] = "B",
+        limit: Annotated[int, Field(
+            description='Track B: max results (default 10)'
+        )] = 10,
+        decision_filter: Annotated[Optional[str], Field(
+            description='Track B: filter by decision (buy, sell, hold)'
+        )] = None,
+        hours_back: Annotated[Optional[int], Field(
+            description='Track B: only decisions within last N hours'
+        )] = None,
+        symbol: Annotated[Optional[str], Field(
+            description='Track A: specific symbol (optional; omit for entire market)'
+        )] = None,
+    ) -> Dict[str, Any]:
+        """
+        Call this when the user asks what the paper-trading system decided and why — the decision log of the
+            signal-engine path (track="B", default) or the LLM judgement path (track="A").
+        Triggers (casual questions too): "what did the system decide?", "최근 가상매매 판단 보여줘",
+            "why did the paper book open X?", "오늘 매매 판단 뭐 했어?", "what does the AI think?",
+            "AI 판단 근거 보여줘", "does the AI agree with the signals?".
+        When to call: review recent automated paper-trading decisions; compare track A with track B.
+        Prerequisites: market://{market_id}/status is useful first for context.
+        Next steps: get_trade_history, get_signals.
+        Caveats: paper-trading decisions only — no real-money order routing. Track A reaches trading only as a
+            capped bias; it is not an order.
+        """
+        return await _decisions_impl(market_id=market_id, track=track, limit=limit,
+                                     decision_filter=decision_filter, hours_back=hours_back, symbol=symbol)
+
+    # [2026-11-02 노출 표면 P2] 숨김 별칭 — 본문 = get_decisions(track=...) 와 같은 호출.
+    @mcp.tool(title='Latest Decisions (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
+    async def get_latest_decisions(
+        market_id: Annotated[str, Field(
+            description='Market ID (crypto, kr_stock, us_stock; aliases coin/kr/us accepted)', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
+        )],
+        limit: Annotated[int, Field(
+            description='Max results (default 10)'
+        )] = 10,
+        decision_filter: Annotated[Optional[str], Field(
+            description='Filter by decision (buy, sell, hold)'
+        )] = None,
+        hours_back: Annotated[Optional[int], Field(
+            description='Only decisions within last N hours'
+        )] = None,
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_decisions(track="B")."""
+        return await _decisions_impl(market_id=market_id, track="B", limit=limit,
+                                     decision_filter=decision_filter, hours_back=hours_back)
+
+    @mcp.tool(title='LLM Trading Decisions (deprecated)', annotations={"readOnlyHint": True, "openWorldHint": False, "idempotentHint": True})
     async def get_llm_trading_decisions(
         market_id: Annotated[str, Field(
             description='Market ID (crypto, kr_stock, us_stock). Aliases coin/kr/us and any letter case are accepted.', json_schema_extra={'enum': ['crypto', 'kr_stock', 'us_stock']}
@@ -473,25 +539,8 @@ def register_decision_tools(mcp, cache):
         symbol: Annotated[Optional[str], Field(
             description='Specific symbol (optional; omit for entire market)'
         )] = None,
-    ) -> LlmTradingDecisionsEnvelope:
-        """
-        Purpose: Track-A (LLM-driven) paper-trading judgement log
-            (Track A = the LLM judgement path, applied to trading only as a capped bias
-            on top of engine signals; Track B = the signal-engine path, see get_latest_decisions).
-        Triggers (casual questions too): "what does the AI think?", "AI는 뭘 사라고 해?",
-            "show the LLM's trade calls", "AI 판단 근거 보여줘", "does the AI agree with the signals?".
-        When to call: inspect LLM-generated reasoning and trade calls.
-        Prerequisites: none.
-        Next steps: get_latest_decisions to compare with Track B.
-        Caveats: paper-trading only.
+    ) -> Dict[str, Any]:
+        """Deprecated alias — use get_decisions(track="A")."""
+        return await _decisions_impl(market_id=market_id, track="A", symbol=symbol)
 
-        """
-        result = await asyncio.to_thread(_get_llm_trading_decisions, market_id=market_id, symbol=symbol)
-        return wrap_tool_response(
-            result, "decisions",
-            _ai_summary_llm_decisions, _user_summary_llm_decisions,
-            next_actions_fn=for_llm_trading_decisions,
-            followup_questions_fn=fq_llm_trading_decisions,
-        )
-    
     logger.info("  [OK] Decision Tools registered (+ LLM Trading Decisions)")
