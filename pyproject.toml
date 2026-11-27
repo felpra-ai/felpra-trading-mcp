@@ -3,8 +3,8 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "oneqaz-trading-mcp"
-version = "0.6.0"
+name = "felpra-trading-mcp"
+version = "0.7.0"
 description = "MCP server for trading signal analysis, position monitoring, market regime detection, and Trust Layer (B2AI credibility verification)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -34,16 +34,16 @@ dependencies = [
 ]
 
 [project.scripts]
-oneqaz-trading-mcp = "oneqaz_trading_mcp.cli:main"
+felpra-trading-mcp = "felpra_trading_mcp.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/oneqaz-trading/oneqaz-trading-mcp"
-Repository = "https://github.com/oneqaz-trading/oneqaz-trading-mcp"
-Issues = "https://github.com/oneqaz-trading/oneqaz-trading-mcp/issues"
+Homepage = "https://github.com/felpra-ai/felpra-trading-mcp"
+Repository = "https://github.com/felpra-ai/felpra-trading-mcp"
+Issues = "https://github.com/felpra-ai/felpra-trading-mcp/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 # runtime data read next to the code (asset_class.py, quality_gate.py) — synced from the monorepo
-oneqaz_trading_mcp = ["asset_classes.json", "quality_gate.json"]
+felpra_trading_mcp = ["asset_classes.json", "quality_gate.json"]

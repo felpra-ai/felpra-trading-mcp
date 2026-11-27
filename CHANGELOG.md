@@ -6,12 +6,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-27
+
+**Renamed.** The project is now **FELPRA** (펠프라). This is the first release under the new names; the
+previous PyPI project gets a final release that points here.
+
+| | before | now |
+|---|---|---|
+| PyPI package | (previous name) | `felpra-trading-mcp` |
+| Python module | (previous name) | `felpra_trading_mcp` |
+| CLI | (previous name) | `felpra-trading-mcp` |
+| Repository | (previous organization) | `github.com/felpra-ai/felpra-trading-mcp` (old URLs redirect) |
+| MCP Registry | `io.github.wnsod/…` | `ai.felpra/felpra-trading-mcp` (DNS-verified namespace) |
+| Hosted endpoint | previous domain | `https://api.felpra.ai/mcp` (the previous host keeps answering during the transition) |
+
+### Changed
+- Resync with the hosted server as deployed on 2026-11-27: OAuth metadata follows the host you connected to,
+  the read scope is now `felpra:read` (the previous read scope is still accepted and mapped to it), the server
+  card name is `ai.felpra/felpra-trading-mcp`.
+- Contact addresses are `contact@felpra.ai`.
+
+### Migration
+- `pip uninstall <previous package> && pip install felpra-trading-mcp`; replace `python -m <previous module>`
+  with `python -m felpra_trading_mcp` and the CLI name in your client config.
+
 ## [0.6.0] - 2026-11-10
 
-Resync with the hosted server as deployed on 2026-11-10 (OneQAZ monorepo `15c8675a`). **Breaking**: the
+Resync with the hosted server as deployed on 2026-11-10 (FELPRA monorepo `15c8675a`). **Breaking**: the
 tool list now depends on the caller's plan, and 15 tool names were folded into parameters.
 
-### Changed — plans (announced 2026-11-03 in the [Terms](https://oneqaz.com/terms), effective 2026-11-10)
+### Changed — plans (announced 2026-11-03 in the [Terms](https://felpra.ai/terms), effective 2026-11-10)
 - `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` are filtered by the caller's
   plan: **21 free** (13 core + 8 verification) / **32 Pro** / **36 internal**; resources 29 / 30 / 33. The
   `market://meta/discovery` catalog, `search` / `fetch`, `market://meta/tool-chains` and `_next_actions`
@@ -68,11 +92,11 @@ tool list now depends on the caller's plan, and 15 tool names were folded into p
   public beta.
 - PRIVACY.md summary follows the hosted policy dated 2026-10-16 (connection-URL referral label `ref`).
 - Claude Code plugin: MCP server `type` is `http` (was `streamable-http`, not a documented value);
-  marketplace owner contact is `contact@oneqaz.com`.
+  marketplace owner contact is `contact@felpra.ai`.
 
 ## [0.5.0] - 2026-10-17
 
-Full resync with the hosted server (`api.oneqaz.com/mcp` as of 2026-10-17) — the first code sync since
+Full resync with the hosted server (`api.felpra.ai/mcp` as of 2026-10-17) — the first code sync since
 0.4.0. Includes the 0.4.6 README corrections.
 
 ### Added
@@ -90,7 +114,7 @@ Full resync with the hosted server (`api.oneqaz.com/mcp` as of 2026-10-17) — t
 
 - FastMCP range widened to `>=2.14,!=3.*,<5`. Tested on FastMCP 2.14.7, 4.0.11 and 4.1.0; 3.x is excluded
   as untested.
-- `oneqaz-trading-mcp serve` sets `DB_BACKEND=postgres` when unset (an unset value was read as the retired
+- `felpra-trading-mcp serve` sets `DB_BACKEND=postgres` when unset (an unset value was read as the retired
   SQLite backend and every query was refused), and Windows consoles no longer print a logging traceback
   for each emoji in the server log.
 - `scripts/sync_from_monorepo.py` repaired and hardened: the API-key store is mapped by an import rewrite
@@ -100,7 +124,7 @@ Full resync with the hosted server (`api.oneqaz.com/mcp` as of 2026-10-17) — t
 
 ### Fixed
 
-- Entity-context tools no longer report a database outage as "not a symbol OneQAZ tracks": when the
+- Entity-context tools no longer report a database outage as "not a symbol FELPRA tracks": when the
   lookup sources cannot be read, `resolution.status` is `unavailable` (with `retryable: true` and
   `unavailable_sources`), and `not_covered` is returned only after every source was read. Sections that
   need a module this deployment does not include now say so instead of calling it a temporary failure.
@@ -122,7 +146,7 @@ Docs-only release. The server code is unchanged from 0.4.5.
 
 ### Fixed
 
-- README no longer claims the package is "the exact code serving `api.oneqaz.com/mcp`". The server code
+- README no longer claims the package is "the exact code serving `api.felpra.ai/mcp`". The server code
   is a snapshot from 0.4.0 (2026-08-23); the README now says so and lists the known differences from the
   hosted endpoint (3 entity-context tools and `get_account_status` are hosted-only, OAuth "Connect free",
   HTTP 401 for unrecognized API keys, FastMCP 4 runtime). A full resync is being prepared.
@@ -131,7 +155,7 @@ Docs-only release. The server code is unchanged from 0.4.5.
 - Access policy: an unrecognized API key is rejected with HTTP 401 on the hosted server (it was documented
   as falling back to the free tier); OAuth account connection documented as optional.
 - Privacy summary: "no accounts" replaced — accounts are optional, and the account identifier is logged
-  when one is connected (matches <https://api.oneqaz.com/privacy>).
+  when one is connected (matches <https://api.felpra.ai/privacy>).
 
 ## [0.4.5] - 2026-10-16
 
@@ -140,12 +164,12 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
 
 ### Changed
 
-- `/privacy`: now the hosted policy effective 2026-10-14, byte-identical to <https://oneqaz.com/privacy>
+- `/privacy`: now the hosted policy effective 2026-10-14, byte-identical to <https://felpra.ai/privacy>
   (site design; EN/KO). It adds the 2026-10-08 optional AI-app account connection (OAuth) and the
   2026-10-14 "Connect free" option — an AI app can connect on the free plan without an API key; such
   accounts are linked to no key or personal details and are deleted automatically once no connection
   remains. The page previously served the 2026-10-07 text.
-- `/keys`: explains connecting from AI apps — choose **Connect free** on the OneQAZ connect screen; Pro
+- `/keys`: explains connecting from AI apps — choose **Connect free** on the FELPRA connect screen; Pro
   users can enter their key on the same screen.
 - `PRIVACY.md`: summary updated to match.
 
@@ -156,7 +180,7 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
   "[email protected]" for readers without JavaScript. No effect when the page is not served
   through Cloudflare.
 - `/terms`: replaced the 2026-07-08 Terms of Use with the Terms of Service published at
-  <https://oneqaz.com/terms> (byte-identical; EN/KO; site design). The live-only clauses are kept
+  <https://felpra.ai/terms> (byte-identical; EN/KO; site design). The live-only clauses are kept
   (derived analytics / no market-data licence, no reconstruction, no redistribution, fees & metering,
   governing law — Republic of Korea). `/privacy` gains a Terms footer link; `/keys` wording now matches
   the privacy policy (per-key usage attribution via a one-way fingerprint).
@@ -165,7 +189,7 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
 
 - `server.json` merged with the monorepo copy and bumped to server version `1.2.0` (the registry's current
   latest is `1.0.0` from 2026-04-07; a lower version would not become latest): adds the hosted
-  `streamable-http` remote (`https://api.oneqaz.com/mcp`, optional `X-API-Key`) and `websiteUrl`, keeps the
+  `streamable-http` remote (`https://api.felpra.ai/mcp`, optional `X-API-Key`) and `websiteUrl`, keeps the
   PyPI package entry (now `0.4.5`, PostgreSQL env vars), new description. Validated against the
   2025-12-11 server schema.
 
@@ -179,7 +203,7 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
   than as pre-news detection; the ledger hash chain's scope is stated precisely (macro-regime
   predictions, sealed per UTC day — tamper-evident after the day closes, not a pre-outcome
   commitment); macro and market structure described as parallel overlays, not a serial chain;
-  `_value_signals` URLs point at `api.oneqaz.com`; missing `market://{market_id}/positions`
+  `_value_signals` URLs point at `api.felpra.ai`; missing `market://{market_id}/positions`
   template and `X-RateLimit-Daily-Limit` header added; the Trust Layer sample is replaced by one
   tested against the live endpoint with fastmcp 2.14 and 4.0 (the old sample used a
   non-existent `mcp.Client` API and illustrative accuracy figures).
@@ -202,10 +226,10 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
 
 ### Changed — `/privacy` page design
 
-- The bundled `/privacy` page now uses the oneqaz.com design system: shared theme (light/dark
+- The bundled `/privacy` page now uses the felpra.ai design system: shared theme (light/dark
   following the device setting), navigation, footer, and an **EN/KO language toggle** with a full
   Korean translation (previously English only, with a one-line Korean subtitle).
-- One HTML source now serves both <https://oneqaz.com/privacy> and <https://api.oneqaz.com/privacy>
+- One HTML source now serves both <https://felpra.ai/privacy> and <https://api.felpra.ai/privacy>
   byte-for-byte, so links and assets are absolute.
 - Policy content is unchanged from 0.4.2. No other code changes.
 
@@ -213,7 +237,7 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
 
 ### Changed — privacy policy
 
-- The policy served at `/privacy` (and published at <https://api.oneqaz.com/privacy>) is updated:
+- The policy served at `/privacy` (and published at <https://api.felpra.ai/privacy>) is updated:
   - **Retention is now explicit.** IP addresses and IP-derived session keys are kept for up to
     12 months, then irreversibly replaced. The previous text ("retained only as long as needed, then
     aggregated or deleted") did not describe an actual deletion process.
@@ -227,9 +251,9 @@ Docs/metadata release plus hosted-page updates. The mirrored server code is othe
 
 ### Added
 
-- `PRIVACY.md` — mirror of the hosted policy plus self-hosting notes: no telemetry to OneQAZ, the two
+- `PRIVACY.md` — mirror of the hosted policy plus self-hosting notes: no telemetry to FELPRA, the two
   outbound calls the server makes, request logs go to your own PostgreSQL, and the bundled `/privacy`
-  route describes OneQAZ's hosted service (replace it for your own deployment).
+  route describes FELPRA's hosted service (replace it for your own deployment).
 
 No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 
@@ -238,28 +262,28 @@ No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 ### Security
 
 - Removed a hard-coded PostgreSQL password default from
-  `oneqaz_trading_mcp/shared/db/config.py`. The 0.4.0 monorepo sync copied it
+  `felpra_trading_mcp/shared/db/config.py`. The 0.4.0 monorepo sync copied it
   verbatim. The password now comes only from the `PG_PASSWORD` environment
   variable. When it is unset, the connection fails at authentication instead of
   silently using a built-in value.
-- The credential embedded in 0.4.0 was revoked on the OneQAZ side, and 0.4.0 is
+- The credential embedded in 0.4.0 was revoked on the FELPRA side, and 0.4.0 is
   yanked on PyPI. No other code changes: 0.4.1 is 0.4.0 plus this fix.
 
 ## [0.4.0] - 2026-08-23
 
 ### Changed — the package is now a faithful production mirror
 
-- **Source policy**: `src/oneqaz_trading_mcp/` is now synced 1:1 from the
-  OneQAZ monorepo's `mcps/` module — the exact code serving
-  `api.oneqaz.com/mcp` — by `scripts/sync_from_monorepo.py` (import prefixes
+- **Source policy**: `src/felpra_trading_mcp/` is now synced 1:1 from the
+  FELPRA monorepo's `mcps/` module — the exact code serving
+  `api.felpra.ai/mcp` — by `scripts/sync_from_monorepo.py` (import prefixes
   rewritten, one public-only patch: the `MCP_TIER_RESOLVER` hook). The
   previous curated fork (English-translated docstrings, SQLite demo backend)
   is retired: it made every sync a manual porting project, which is how this
   repo froze between April and August 2026 while the hosted surface kept
   evolving.
 - **BREAKING — PostgreSQL-only**: the local SQLite demo backend is gone.
-  Self-hosting requires a OneQAZ-compatible PostgreSQL (`DB_BACKEND=postgres`
-  + `PG_*` env vars; a read-only role suffices). `oneqaz-trading-mcp init`
+  Self-hosting requires a FELPRA-compatible PostgreSQL (`DB_BACKEND=postgres`
+  + `PG_*` env vars; a read-only role suffices). `felpra-trading-mcp init`
   now prints a deprecation notice and exits. Note: no working install is
   broken by this — PyPI 0.2.0 could not run at all (`from mcps.*` import bug,
   see 0.3.0 notes), and 0.3.0 was never uploaded.
@@ -304,7 +328,7 @@ No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 ## [0.3.0] - 2026-04-20
 
 ### Fixed
-- **Critical**: package imports — previously shipped with `from mcps.*` imports that only worked inside the private monorepo. Users installing from PyPI since 0.1.0 got `ModuleNotFoundError` at runtime. All 10 files now import from `oneqaz_trading_mcp.*`.
+- **Critical**: package imports — previously shipped with `from mcps.*` imports that only worked inside the private monorepo. Users installing from PyPI since 0.1.0 got `ModuleNotFoundError` at runtime. All 10 files now import from `felpra_trading_mcp.*`.
 - `resources/__init__.py` and `tools/__init__.py` were empty — populated with `register_*` exports so `server.py` can wire handlers.
 - Middleware consumed the request body without restoring it — Starlette's `BaseHTTPMiddleware` internally caches body reads, so downstream FastMCP handlers continue to work. Reordered middleware so body-parse runs once before tier gate + rate limiter.
 
@@ -312,7 +336,7 @@ No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 - **Trust Layer (13 tools)** — previously documented as "4 tools" in 0.2.0. The public server now exposes the full set: `get_prediction_accuracy`, `get_backtest_tuning_state`, `get_monthly_accuracy_trend`, `get_news_leading_indicator_performance`, `get_news_causality_breakdown`, `get_feature_governance_state`, `get_structure_calibration`, `get_structure_validation_history`, `get_strategy_leaderboard`, `get_active_predictions`, `get_macro_influence_map`, `get_cross_market_correlation`, `get_role_analysis`.
 - **Portfolio tools (11)**: position queries, trade history, analytics, LLM decisions (all gated to `internal` tier).
 - **Pro tools (3)**: `get_signals`, `get_signal_detail`, `explain_decision`.
-- **Tier gate** (`tier_registry.py`) — single source of truth mapping each tool/resource to its required tier (`free`/`pro`/`internal`). Enforced in middleware before the handler runs, returning HTTP 403 with JSON-RPC `error.code = -32001`. Identical policy between this public package and the internal OneQAZ deployment.
+- **Tier gate** (`tier_registry.py`) — single source of truth mapping each tool/resource to its required tier (`free`/`pro`/`internal`). Enforced in middleware before the handler runs, returning HTTP 403 with JSON-RPC `error.code = -32001`. Identical policy between this public package and the internal FELPRA deployment.
 - **`MCP_TIER_RESOLVER` env var** — self-hosters can plug in their own `module:function` to resolve an API key to a tier. Without a resolver, all callers are `free`.
 - **Analytics writer** (`analytics.py`) — per-request SQLite audit log with client classification (`claude-code` / `chatgpt` / `cursor` / ...), intent tagging (`trust_eval` / `decision_support` / `data_query` / `discovery`), and 30-min session bucketing. Path configurable via `MCP_ANALYTICS_DB`.
 - **Actionable error responses** — `mcp_error(MCPErrorCode.X, reason, action=MCPErrorAction.RETRY)` builder so errors carry an `action` + `fallback_tool` + `action_value` that an AI consumer can react to.
@@ -320,14 +344,14 @@ No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 
 ### Changed
 - README rewritten — documents actual 27 tools + 34 resource endpoints across three tiers, replacing the stale "19 Resources + 4 Tools" claim.
-- `pyproject.toml` Homepage URL corrected from `github.com/oneqaz` to `github.com/oneqaz-trading` (matches the repo org).
+- `pyproject.toml` Homepage URL corrected to the repository's organization path.
 - `.gitattributes` added — normalizes line endings to `LF` across OS to prevent CRLF churn on Windows clones.
 
 ## [0.1.5] - 2026-04-03
 
 ### Changed
 - README rewritten — positioned as "the context layer for financial AI"
-- Added "Why OneQAZ" comparison table and AI developer-focused use cases
+- Added "Why FELPRA" comparison table and AI developer-focused use cases
 - Quick Start reordered: Live API first, local install second
 - Added SECURITY.md, CHANGELOG.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md
 - Tool annotations added (readOnlyHint, title) for MCP spec compliance
@@ -345,7 +369,7 @@ No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 - Live API connection option in README
 
 ### Changed
-- Repository URL moved to oneqaz-trading org
+- Repository URL moved to felpra-trading org
 
 ## [0.1.3] - 2026-04-01
 
@@ -376,6 +400,6 @@ No other code changes: 0.4.2 is 0.4.1 plus the updated policy page.
 - SQLite-based data layer with configurable paths
 - Caching with configurable TTL per resource type
 - `_llm_summary` field on every response for AI agent consumption
-- CLI: `oneqaz-trading-mcp init` (sample data) and `oneqaz-trading-mcp serve`
+- CLI: `felpra-trading-mcp init` (sample data) and `felpra-trading-mcp serve`
 - Docker support
-- Live API at api.oneqaz.com/mcp
+- Live API at api.felpra.ai/mcp

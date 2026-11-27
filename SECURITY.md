@@ -9,11 +9,11 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in oneqaz-trading-mcp, please report it responsibly.
+If you discover a security vulnerability in felpra-trading-mcp, please report it responsibly.
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
-Instead, please email: **security@oneqaz.com**
+Instead, please email: **contact@felpra.ai**
 
 Include:
 - Description of the vulnerability
@@ -30,8 +30,8 @@ Include:
 ## Scope
 
 This policy covers:
-- The `oneqaz-trading-mcp` PyPI package
-- The live API at `api.oneqaz.com/mcp`
+- The `felpra-trading-mcp` PyPI package
+- The live API at `api.felpra.ai/mcp`
 - The official Docker image
 
 ## Security Design

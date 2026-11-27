@@ -10,4 +10,4 @@ RUN pip install --no-cache-dir .
 # PostgreSQL-only since 0.4.0: pass DB_BACKEND=postgres + PG_* env at runtime
 EXPOSE 8010
 
-CMD ["oneqaz-trading-mcp", "serve"]
+CMD ["felpra-trading-mcp", "serve"]

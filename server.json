@@ -1,26 +1,26 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.wnsod/oneqaz-trading-mcp",
-  "title": "OneQAZ Trading Intelligence",
+  "name": "ai.felpra/felpra-trading-mcp",
+  "title": "FELPRA Trading Intelligence",
   "description": "Verifiable crypto/KR/US market intelligence for AI agents: signals, hash-chained ledger. Not advice.",
-  "version": "1.4.0",
-  "websiteUrl": "https://oneqaz.com",
+  "version": "2.0.0",
+  "websiteUrl": "https://felpra.ai",
   "repository": {
-    "url": "https://github.com/oneqaz-trading/oneqaz-trading-mcp",
+    "url": "https://github.com/felpra-ai/felpra-trading-mcp",
     "source": "github"
   },
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "oneqaz-trading-mcp",
-      "version": "0.6.0",
+      "identifier": "felpra-trading-mcp",
+      "version": "0.7.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "PG_HOST",
-          "description": "PostgreSQL host (OneQAZ-compatible schema; read-only role suffices)",
+          "description": "PostgreSQL host (FELPRA-compatible schema; read-only role suffices)",
           "isRequired": true,
           "isSecret": false
         },
@@ -54,7 +54,7 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://api.oneqaz.com/mcp",
+      "url": "https://api.felpra.ai/mcp",
       "headers": [
         {
           "name": "X-API-Key",

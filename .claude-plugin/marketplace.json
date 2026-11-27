@@ -1,21 +1,21 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "oneqaz-trading-mcp",
+  "name": "felpra-trading-mcp",
   "description": "Live trading intelligence MCP for crypto, Korean stocks, and US stocks",
   "owner": {
-    "name": "OneQAZ",
-    "email": "contact@oneqaz.com"
+    "name": "FELPRA",
+    "email": "contact@felpra.ai"
   },
   "plugins": [
     {
-      "name": "oneqaz-trading",
-      "source": "./plugins/oneqaz-trading",
-      "description": "Live market data, signals, positions, and macro analysis across crypto, KR stocks, and US stocks. Connects to api.oneqaz.com/mcp (free tier: 1,500 req/day).",
+      "name": "felpra-trading",
+      "source": "./plugins/felpra-trading",
+      "description": "Live market data, signals, positions, and macro analysis across crypto, KR stocks, and US stocks. Connects to api.felpra.ai/mcp (free tier: 1,500 req/day).",
       "version": "1.0.0",
       "author": {
-        "name": "OneQAZ"
+        "name": "FELPRA"
       },
-      "homepage": "https://github.com/oneqaz-trading/oneqaz-trading-mcp",
+      "homepage": "https://github.com/felpra-ai/felpra-trading-mcp",
       "category": "productivity",
       "keywords": ["trading", "market-data", "crypto", "stocks", "signals", "regime", "macro", "finance"]
     }

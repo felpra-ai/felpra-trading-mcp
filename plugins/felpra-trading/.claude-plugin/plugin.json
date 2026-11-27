@@ -1,0 +1,11 @@
+{
+  "name": "felpra-trading",
+  "description": "Market context and verifiable evidence for AI agents — regimes, signal scores with their measured hit rates, and a tamper-evident prediction ledger for crypto, Korean stocks and US stocks. Not investment advice.",
+  "version": "1.0.0",
+  "mcpServers": {
+    "felpra-trading": {
+      "type": "http",
+      "url": "https://api.felpra.ai/mcp"
+    }
+  }
+}

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Sync this public package from the OneQAZ monorepo (source of truth).
+"""Sync this public package from the FELPRA monorepo (source of truth).
 
 This repository mirrors the monorepo's ``mcps/`` module — the code serving
-https://api.oneqaz.com/mcp — plus a small vendored subset of monorepo helpers
+https://api.felpra.ai/mcp — plus a small vendored subset of monorepo helpers
 so the package imports cleanly outside the monorepo. Curated rewrites (English
 translation, SQLite demo backend) were retired in 0.4.0: they made every sync a
 manual porting project, which is how this repo went stale between 2026-04 and
@@ -12,11 +12,11 @@ stopped matching and this script could not run).
 Usage (from the public repo root, monorepo checked out at C:\\auto_trader):
 
     python scripts/sync_from_monorepo.py            # sync + checks + report
-    ONEQAZ_MONOREPO=/path/to/auto_trader python scripts/sync_from_monorepo.py
+    FELPRA_MONOREPO=/path/to/auto_trader python scripts/sync_from_monorepo.py
 
 What it does:
   1. Mirrors ``mcps/*.py`` + ``mcps/tools/`` + ``mcps/resources/`` +
-     ``mcps/entity/`` into ``src/oneqaz_trading_mcp/`` (non-Python files are
+     ``mcps/entity/`` into ``src/felpra_trading_mcp/`` (non-Python files are
      never copied). Top-level public-only files (``PRESERVE``) are kept, and
      mirrored files that no longer exist in the monorepo are removed.
   2. Vendors the monorepo helpers the mirrored code hard-requires (``VENDOR``).
@@ -25,7 +25,7 @@ What it does:
      external_context.core.db_utils) is *not* vendored — those call paths
      degrade with explicit errors outside the monorepo.
   3. Rewrites import prefixes so the package is self-contained
-     (``mcps.`` / ``shared.`` / vendored paths → ``oneqaz_trading_mcp.``).
+     (``mcps.`` / ``shared.`` / vendored paths → ``felpra_trading_mcp.``).
      The hosted API-key store (``api.marketplace.key_store``) is rewritten to
      the public-only ``self_host_auth`` module, which implements the
      ``MCP_TIER_RESOLVER`` hook for self-hosters. (Until 0.4.x this was a text
@@ -51,8 +51,8 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PKG = REPO_ROOT / "src" / "oneqaz_trading_mcp"
-MONOREPO = Path(os.environ.get("ONEQAZ_MONOREPO", r"C:\auto_trader"))
+PKG = REPO_ROOT / "src" / "felpra_trading_mcp"
+MONOREPO = Path(os.environ.get("FELPRA_MONOREPO", r"C:\auto_trader"))
 
 # 공개 패키지 전용 파일 — 미러가 절대 덮어쓰거나 지우지 않는다 (최상위 기준).
 PRESERVE = {"__init__.py", "__main__.py", "cli.py", "init_db.py", "self_host_auth.py"}
@@ -97,29 +97,29 @@ VENDOR_NAMESPACES = (
 
 # import 접두어 재작성 (문자열 치환 — from/import 문만 노린 보수적 패턴)
 REWRITES = [
-    ("from mcps.", "from oneqaz_trading_mcp."),
-    ("from mcps import", "from oneqaz_trading_mcp import"),
-    ("import mcps.", "import oneqaz_trading_mcp."),
-    ("from shared.", "from oneqaz_trading_mcp.shared."),
+    ("from mcps.", "from felpra_trading_mcp."),
+    ("from mcps import", "from felpra_trading_mcp import"),
+    ("import mcps.", "import felpra_trading_mcp."),
+    ("from shared.", "from felpra_trading_mcp.shared."),
     (
         "from data_collection.core.intervals",
-        "from oneqaz_trading_mcp.data_collection.core.intervals",
+        "from felpra_trading_mcp.data_collection.core.intervals",
     ),
-    ("from api.insight.schema", "from oneqaz_trading_mcp.api.insight.schema"),
+    ("from api.insight.schema", "from felpra_trading_mcp.api.insight.schema"),
     (
         "from external_context.core.news_scope",
-        "from oneqaz_trading_mcp.external_context.core.news_scope",
+        "from felpra_trading_mcp.external_context.core.news_scope",
     ),
     (
         "from external_context.core.keyword_match",
-        "from oneqaz_trading_mcp.external_context.core.keyword_match",
+        "from felpra_trading_mcp.external_context.core.keyword_match",
     ),
     (
         "from agent_history.core.feature_promoter",
-        "from oneqaz_trading_mcp.agent_history.core.feature_promoter",
+        "from felpra_trading_mcp.agent_history.core.feature_promoter",
     ),
     # 공개 패치: 호스팅 키 저장소 → 자체 호스팅 해석기 (MCP_TIER_RESOLVER)
-    ("from api.marketplace.key_store", "from oneqaz_trading_mcp.self_host_auth"),
+    ("from api.marketplace.key_store", "from felpra_trading_mcp.self_host_auth"),
 ]
 
 # 동기화 뒤 남아 있으면 안 되는 import (재작성 누락 = 공개 패키지에서 ImportError)
@@ -137,6 +137,12 @@ PUBLIC_PATCHES = [
         "analytics.py",
         re.compile(r"""getenv\(\s*"MCP_SELF_TRAFFIC_IPS"\s*,\s*"[^"]*"\s*\)"""),
         'getenv("MCP_SELF_TRAFFIC_IPS", "")',
+    ),
+    # [2026-11-27] 운영자 회선 공인 IP 를 적은 주석(11-24 회선 교체 기록) — 공개본에서는 내용 없이 한 줄로.
+    (
+        "analytics.py",
+        re.compile(r"^# \[2026-11-24 [^\n]*\n# [^\n]*sync_from_monorepo\.py\)\.\n", re.M),
+        "# Operator self-traffic IPs come from MCP_SELF_TRAFFIC_IPS (hosted configuration, empty in this package).\n",
     ),
 ]
 
@@ -179,7 +185,7 @@ def _check(pkg: Path) -> int:
     """동기화 결과 검사. 실패 건수를 돌려준다 (0 = 통과)."""
     failures = 0
     if not (pkg / "self_host_auth.py").is_file():
-        print("ERROR: src/oneqaz_trading_mcp/self_host_auth.py is missing - the key-store rewrite needs it.")
+        print("ERROR: src/felpra_trading_mcp/self_host_auth.py is missing - the key-store rewrite needs it.")
         failures += 1
     for f in sorted(pkg.rglob("*.py")):
         if "__pycache__" in f.parts:
@@ -216,7 +222,7 @@ def _check(pkg: Path) -> int:
 def main() -> int:
     mcps = MONOREPO / "mcps"
     if not mcps.is_dir():
-        print(f"ERROR: monorepo mcps/ not found at {mcps} (set ONEQAZ_MONOREPO)")
+        print(f"ERROR: monorepo mcps/ not found at {mcps} (set FELPRA_MONOREPO)")
         return 1
 
     copied = 0
@@ -284,7 +290,7 @@ def main() -> int:
         print(f"ERROR: {failures} check failure(s) - do not commit or release this sync.")
         return 1
     print("checks: ok")
-    print("next: bump version in src/oneqaz_trading_mcp/__init__.py + "
+    print("next: bump version in src/felpra_trading_mcp/__init__.py + "
           "pyproject.toml + server.json, update README/CHANGELOG, run smoke test")
     return 0
 

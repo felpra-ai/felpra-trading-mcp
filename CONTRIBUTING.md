@@ -1,4 +1,4 @@
-# Contributing to oneqaz-trading-mcp
+# Contributing to felpra-trading-mcp
 
 Thanks for your interest in contributing.
 
@@ -6,7 +6,7 @@ Thanks for your interest in contributing.
 
 ### Bug Reports
 
-Open a [GitHub Issue](https://github.com/oneqaz-trading/oneqaz-trading-mcp/issues) with:
+Open a [GitHub Issue](https://github.com/felpra-ai/felpra-trading-mcp/issues) with:
 - What you expected to happen
 - What actually happened
 - Steps to reproduce
@@ -42,11 +42,11 @@ Follow conventional commits:
 
 ### Architecture
 
-- **Resources** (read-only): Go in `src/oneqaz_trading_mcp/resources/`
-- **Tools** (read-only queries with parameters): Go in `src/oneqaz_trading_mcp/tools/`
+- **Resources** (read-only): Go in `src/felpra_trading_mcp/resources/`
+- **Tools** (read-only queries with parameters): Go in `src/felpra_trading_mcp/tools/`
 - All tools must include `annotations={"readOnlyHint": True, "destructiveHint": False}`
 - Every response must include an `_llm_summary` field
 
 ## Questions?
 
-Open an issue or reach out at support@oneqaz.com.
+Open an issue or reach out at contact@felpra.ai.

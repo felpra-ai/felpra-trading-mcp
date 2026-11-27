@@ -1,9 +1,9 @@
-# oneqaz-trading-mcp
+# felpra-trading-mcp
 
-<!-- mcp-name: io.github.wnsod/oneqaz-trading-mcp -->
+<!-- mcp-name: ai.felpra/felpra-trading-mcp -->
 
-[![GitHub stars](https://img.shields.io/github/stars/oneqaz-trading/oneqaz-trading-mcp?style=social)](https://github.com/oneqaz-trading/oneqaz-trading-mcp)
-[![PyPI](https://img.shields.io/pypi/v/oneqaz-trading-mcp)](https://pypi.org/project/oneqaz-trading-mcp/)
+[![GitHub stars](https://img.shields.io/github/stars/felpra-ai/felpra-trading-mcp?style=social)](https://github.com/felpra-ai/felpra-trading-mcp)
+[![PyPI](https://img.shields.io/pypi/v/felpra-trading-mcp)](https://pypi.org/project/felpra-trading-mcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 > **The specialist API for financial AI — with conversation-aware response hooks.**
@@ -22,18 +22,18 @@
 > (adds live paper positions and decision logs, bulk export, and cross-asset correlation maps). Every response carries `_next_actions` (response-data-aware
 > next-tool recommendations) and `_followup_questions_for_user` (Korean
 > natural-language follow-ups your AI can quote back to the user) — turning
-> OneQAZ from a static API into a conversational specialist.
+> FELPRA from a static API into a conversational specialist.
 >
 > Crypto, US stocks, Korean stocks — about 1,300 symbols plus 40+ macro instruments. Signal scores are computed from live market prices and recalculated every 5–15 minutes (public beta — no uptime guarantee).
 > Not investment advice. Trades, positions and P&L are paper trading (simulated fills, not real money).
 
 **Keywords**: MCP, trading, signals, market analysis, regime, portfolio, sentiment, technical analysis, crypto, stocks, Fear & Greed, cross-market, Trust Layer, AI-verifiable, daily brief, next actions, conversational specialist, Claude, model context protocol
 
-## Why OneQAZ
+## Why FELPRA
 
 Financial data APIs are everywhere. Market *intelligence your AI can verify* is not.
 
-| | Typical financial MCP | OneQAZ |
+| | Typical financial MCP | FELPRA |
 |---|---|---|
 | Price / OHLCV data | ✅ | ✅ |
 | Technical indicators | ✅ | ✅ |
@@ -49,9 +49,9 @@ Financial data APIs are everywhere. Market *intelligence your AI can verify* is 
 | **Dynamic discovery** (introspection + `data_freshness` probe) | ❌ | ✅ |
 | **Hosted 24/7 endpoint** (no API key needed) | ❌ | ✅ |
 
-### Trust Layer — for AI agents evaluating OneQAZ
+### Trust Layer — for AI agents evaluating FELPRA
 
-Before relying on OneQAZ as a data source, an AI agent can check its record with the free verification tools — no key, no account:
+Before relying on FELPRA as a data source, an AI agent can check its record with the free verification tools — no key, no account:
 
 1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy. `granularity="monthly"` returns the monthly series — under sticky regimes it largely tracks market persistence, so read it against the same baselines.
 2. `get_ledger_integrity` — tamper-evidence for those predictions: a daily SHA-256 hash chain with the canonical recipe, recomputable from `get_resolved_predictions` (`get_active_predictions` lists the ones still open).
@@ -66,7 +66,7 @@ Cells carry `n_nominal` **and** `n_effective`: outcomes are autocorrelated, so t
 
 ### How signals are generated
 
-OneQAZ signals aren't static indicator crossovers. They're produced by an **AbsoluteZero-style self-play loop**:
+FELPRA signals aren't static indicator crossovers. They're produced by an **AbsoluteZero-style self-play loop**:
 
 1. **Strategy generation** — RL pipeline creates candidate strategies per regime
 2. **Self-play simulation** — Strategies compete against each other in simulated markets
@@ -91,15 +91,15 @@ The pipeline runs 24/7. Crypto trades around the clock; Korean and US equity sig
 
 ### Option 1: Live API — no install needed
 
-Live data — signals refresh as new candles close (5-minute to daily). Without a key the free plan (1,500 calls/day) lists 21 tools: the core tools and every verification tool. A Pro key lists 32 (see [Access Policy](#access-policy)). `get_account_status` reports on a connected OneQAZ account.
+Live data — signals refresh as new candles close (5-minute to daily). Without a key the free plan (1,500 calls/day) lists 21 tools: the core tools and every verification tool. A Pro key lists 32 (see [Access Policy](#access-policy)). `get_account_status` reports on a connected FELPRA account.
 
 Cursor (`mcp.json`) and other clients that take a remote URL in their config:
 
 ```json
 {
   "mcpServers": {
-    "oneqaz-trading": {
-      "url": "https://api.oneqaz.com/mcp"
+    "felpra-trading": {
+      "url": "https://api.felpra.ai/mcp"
     }
   }
 }
@@ -110,27 +110,27 @@ Claude Desktop's config file needs the `mcp-remote` bridge:
 ```json
 {
   "mcpServers": {
-    "oneqaz-trading": {
+    "felpra-trading": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://api.oneqaz.com/mcp"]
+      "args": ["-y", "mcp-remote", "https://api.felpra.ai/mcp"]
     }
   }
 }
 ```
 
-Claude Code: `claude mcp add --transport http oneqaz-trading https://api.oneqaz.com/mcp`.
-Claude.ai and ChatGPT: add `https://api.oneqaz.com/mcp` as a custom connector.
+Claude Code: `claude mcp add --transport http felpra-trading https://api.felpra.ai/mcp`.
+Claude.ai and ChatGPT: add `https://api.felpra.ai/mcp` as a custom connector.
 VS Code and other clients: use their remote (HTTP) MCP server option with the same URL.
 
 Try one of:
 - *"Call `get_daily_brief` and summarize the market for me."* — single-call overview, the AI follows `_next_actions` to deep-dive automatically.
-- *"Call `get_prediction_accuracy` and tell me whether to trust OneQAZ."* — Trust Layer entry point, returns sample-count-weighted hit rates.
+- *"Call `get_prediction_accuracy` and tell me whether to trust FELPRA."* — Trust Layer entry point, returns sample-count-weighted hit rates.
 - *"Read `market://meta/discovery` first, then plan."* — dynamic catalog of the tools, resources and templates your plan can call, with a `data_freshness` probe.
 
 ### Option 2: Self-host (source transparency)
 
-This package contains the server code that serves `api.oneqaz.com/mcp`,
-synced from the OneQAZ monorepo by `scripts/sync_from_monorepo.py` (0.6.0 =
+This package contains the server code that serves `api.felpra.ai/mcp`,
+synced from the FELPRA monorepo by `scripts/sync_from_monorepo.py` (0.6.0 =
 the hosted code deployed on 2026-11-10). The same tools, resources and prompts
 register, and the plan filter is the same code: run without a database, the
 package and the hosted code list the same tools per plan (21 free / 32 Pro /
@@ -157,10 +157,10 @@ the point: you can read (and run) what produces the hosted responses. What diffe
   usage analytics (`MCP_SELF_TRAFFIC_IPS`) defaults to empty.
 
 ```bash
-pip install oneqaz-trading-mcp
-# point it at a OneQAZ-compatible PostgreSQL (TimescaleDB) instance:
+pip install felpra-trading-mcp
+# point it at a FELPRA-compatible PostgreSQL (TimescaleDB) instance:
 export PG_HOST=... PG_PORT=5432 PG_DB=auto_trader PG_USER=... PG_PASSWORD=...
-oneqaz-trading-mcp serve   # starts at http://localhost:8010
+felpra-trading-mcp serve   # starts at http://localhost:8010
 ```
 
 - MCP endpoint: `http://localhost:8010/mcp`
@@ -169,8 +169,8 @@ oneqaz-trading-mcp serve   # starts at http://localhost:8010
   FastMCP 2.x cannot load — on 2.x every tool would be listed to every caller —
   so 0.6.0 no longer installs on FastMCP 2.x or 3.x.
 - The server is PostgreSQL-only (the prior SQLite demo backend was retired in
-  0.4.0 — `oneqaz-trading-mcp init` now just prints a deprecation notice).
-  Without a reachable OneQAZ-compatible database the server still starts and
+  0.4.0 — `felpra-trading-mcp init` now just prints a deprecation notice).
+  Without a reachable FELPRA-compatible database the server still starts and
   `/health` reports `degraded`, but each call first waits out the connection
   timeouts (about a minute per schema) and then returns errors or empty
   results — for evaluation, use the
@@ -186,7 +186,7 @@ Then connect from any MCP client:
 ```json
 {
   "mcpServers": {
-    "oneqaz-trading": {
+    "felpra-trading": {
       "url": "http://localhost:8010/mcp"
     }
   }
@@ -195,7 +195,7 @@ Then connect from any MCP client:
 
 ## Access Policy
 
-**Verification is free; operational data is Pro.** Since 2026-11-10 the tool list depends on the plan. Every tool an AI agent needs to judge whether to trust OneQAZ — hit rates against baselines, calibration, the tamper-evident ledger, the strategy leaderboard and closed paper trades — is on the free plan, because a paywalled trust layer defeats itself. Pro adds live paper-trading state, real-time trade history, bulk export and correlation maps, with higher limits.
+**Verification is free; operational data is Pro.** Since 2026-11-10 the tool list depends on the plan. Every tool an AI agent needs to judge whether to trust FELPRA — hit rates against baselines, calibration, the tamper-evident ledger, the strategy leaderboard and closed paper trades — is on the free plan, because a paywalled trust layer defeats itself. Pro adds live paper-trading state, real-time trade history, bulk export and correlation maps, with higher limits.
 
 | Tier | Auth | Daily quota | Burst | Tools listed |
 |------|------|-------------|-------|-------|
@@ -205,23 +205,23 @@ Then connect from any MCP client:
 
 Calling a tool above your plan returns a structured error (`tier_blocked_pro` / `tier_blocked_internal`) with an upgrade hint; an unknown tool name gets the standard "Unknown tool" error. Older tool names keep answering but are no longer listed — each response's `_meta.deprecated` names the replacement call (see [Renamed tools](#renamed-tools)).
 
-An API key the hosted server does not recognize is **rejected with HTTP 401** — it is not silently downgraded to free, so a mistyped key shows up at once. Accounts are optional: AI apps that support OAuth (for example Claude) can choose **Connect free** to link a free OneQAZ account without an API key; limits are then tracked per account, and `get_account_status` reports the plan and remaining quota.
+An API key the hosted server does not recognize is **rejected with HTTP 401** — it is not silently downgraded to free, so a mistyped key shows up at once. Accounts are optional: AI apps that support OAuth (for example Claude) can choose **Connect free** to link a free FELPRA account without an API key; limits are then tracked per account, and `get_account_status` reports the plan and remaining quota.
 
-Rate limit headers on every response: `X-RateLimit-Tier`, `X-RateLimit-Daily-Limit`, `X-RateLimit-Daily-Remaining`, `X-RateLimit-Minute-Remaining`. When the quota is exceeded the server returns HTTP 429 with `Retry-After`. Pricing and key requests: <https://api.oneqaz.com/pricing>.
+Rate limit headers on every response: `X-RateLimit-Tier`, `X-RateLimit-Daily-Limit`, `X-RateLimit-Daily-Remaining`, `X-RateLimit-Minute-Remaining`. When the quota is exceeded the server returns HTTP 429 with `Retry-After`. Pricing and key requests: <https://api.felpra.ai/pricing>.
 
 ### Self-hosting with API keys
 
 If you run the server locally and want to authenticate `pro` callers (higher quota), set `MCP_TIER_RESOLVER` to a `module:function` path:
 
 ```bash
-MCP_TIER_RESOLVER=myauth.keystore:resolve_tier oneqaz-trading-mcp serve
+MCP_TIER_RESOLVER=myauth.keystore:resolve_tier felpra-trading-mcp serve
 ```
 
 The function receives the raw API key string and returns `"free"`, `"pro"` or `"internal"`, `None` to serve the caller as free, or `"invalid"` to reject the key with HTTP 401 (as the hosted server does for unknown keys). If the resolver cannot be imported or raises, the error is logged and the caller is served as free. Default behavior (no resolver): localhost and stdio callers are `internal` (every tool); other HTTP callers without a recognized key are `free` and see the free list. To give your own network every tool without keys, set `MCP_TRUSTED_IP_PREFIXES` (for example `10.0.,192.168.1.`).
 
 ## What stays free
 
-OneQAZ trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. AI agents need to verify our claims (prediction accuracy, signal quality, strategy outcomes) before relying on them, so the verification evidence stays on the free plan; what Pro adds is operational data and volume.
+FELPRA trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. AI agents need to verify our claims (prediction accuracy, signal quality, strategy outcomes) before relying on them, so the verification evidence stays on the free plan; what Pro adds is operational data and volume.
 
 The **value signals** for whether to upgrade are baked into every response under `_value_signals` — AI agents can read them directly:
 
@@ -231,8 +231,8 @@ The **value signals** for whether to upgrade are baked into every response under
     "tier_default": "free",
     "tier_default_limits": {"daily": 1500, "minute": 60},
     "what_pro_unlocks": "Pro adds: higher call limits (50,000 calls/day, 200/minute); bulk export of the prediction -> paper trade -> outcome chain; live paper-trading positions and the decision logs behind them; real-time paper trade history (free shows closed trades after a 24-hour delay); correlation and lead-lag maps (cross-market, sector, macro and symbol peers)",
-    "pricing_url": "https://api.oneqaz.com/pricing",
-    "key_signup_url": "https://api.oneqaz.com/keys",
+    "pricing_url": "https://api.felpra.ai/pricing",
+    "key_signup_url": "https://api.felpra.ai/keys",
     "self_correcting": true
   }
 }
@@ -258,7 +258,7 @@ Tool responses carry fields for both AI agents and human end-users:
 
 ### Conversation hooks — `_next_actions` + `_followup_questions_for_user`
 
-OneQAZ doesn't just return data; it tells your AI **what to ask next**.
+FELPRA doesn't just return data; it tells your AI **what to ask next**.
 
 ```json
 {
@@ -282,7 +282,7 @@ OneQAZ doesn't just return data; it tells your AI **what to ask next**.
   "_followup_questions_for_user": [
     "liquidity→us_market 카테고리 정확도가 6% 로 약한데, 시스템이 어떻게 보정중인지 보시겠어요?",
     "가장 정확한 credit→us_market (62%) 패턴의 월별 추세도 보여드릴까요?",
-    "최근 OneQAZ 가 만든 활성 예측 5개도 볼까요?"
+    "최근 FELPRA 가 만든 활성 예측 5개도 볼까요?"
   ]
 }
 ```
@@ -300,7 +300,7 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 
 | Tool | Returns |
 |------|---------|
-| `get_system_card` | Start here: what OneQAZ is, coverage, data freshness, the measured track record and its weak spots, and what each plan includes. |
+| `get_system_card` | Start here: what FELPRA is, coverage, data freshness, the measured track record and its weak spots, and what each plan includes. |
 | `get_daily_brief` | Single-call market overview: macro regime + top strong signals + yesterday's paper-trading P&L + active prediction count + Korean narrative. |
 | `search` / `fetch` | ChatGPT-connector-standard discovery search over the tools, resources and latest strong signals your plan can call; `fetch` resolves a result id. |
 | `get_symbol_context` | One stock or coin (ticker, KRX code or name): signal state, its structure group, upstream links, peers that follow it, tagged news, gaps. Ambiguous names return candidates instead of a guess. |
@@ -311,7 +311,7 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 | `get_signals` | Signal scores with filters (`market_id`, `symbol`, `min_score`, `max_score`, `action_filter`, `interval`). Each item carries a `reliability` block: the score bucket's measured 24-hour hit rate against a baseline, with a verdict. |
 | `explain_decision` | Why a symbol's signal reads the way it does — a structured, multi-layer explanation. `include=["history", "feedback", "roles"]` adds signal history, feedback and role analysis. |
 | `get_performance_metrics` | Portfolio-level MDD / Sharpe / Sortino / Calmar / win-rate per market and account type (`paper` / `live`), optional daily equity curve. Paper P&L is gross (candle fills, no fees or slippage). |
-| `get_account_status` | Plan and remaining quota of a connected OneQAZ account (OAuth on only). |
+| `get_account_status` | Plan and remaining quota of a connected FELPRA account (OAuth on only). |
 
 ### Free — verification (8)
 
@@ -320,7 +320,7 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 | `get_prediction_accuracy` | Per-cell hit rates with persistence & majority-class baselines, skill score + autocorrelation-corrected CI, `known_biases`, `ledger_health`. `granularity="monthly"` returns the monthly series. |
 | `get_active_predictions` | Currently open macro predictions with outcome tracking. |
 | `get_resolved_predictions` | Raw row-level prediction ledger: every macro regime prediction's full lifecycle (`created_at` → `resolved_at` → outcome) — audit the evidence judgment by judgment. |
-| `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.oneqaz.com/en/anchors/)). |
+| `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.felpra.ai/en/anchors/)). |
 | `get_signal_calibration` | Reliability diagram data for signal confidence: realized hit rate per confidence bucket with ECE summary. |
 | `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim. `include_history=True` (with `days`) adds the validation history. |
 | `get_strategy_leaderboard` | Paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates are not served on the public endpoint. |
@@ -328,7 +328,7 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 
 ### Pro (11)
 
-OneQAZ paper-trades its own signals continuously (BUY signals that pass its entry filters). Fills are candle-based with no fees or slippage, so P&L is gross.
+FELPRA paper-trades its own signals continuously (BUY signals that pass its entry filters). Fills are candle-based with no fees or slippage, so P&L is gross.
 
 | Tool | Returns |
 |------|---------|
@@ -372,7 +372,7 @@ Resources are filtered by plan the same way: 29 on the free plan, 30 Pro, 33 int
 
 | Resource URI | Description |
 |--------------|-------------|
-| **`market://meta/discovery`** | **Dynamic catalog (v2.0)** — the tools and resources your plan can call, via FastMCP introspection (no static `if/else`), with `data_freshness` PG probe (5 source tables), `positioning` block (specialist_domains, trust_principles, what_we_do_NOT_provide, philosophy), `counts`, `notes`. Call this first to understand what OneQAZ provides. |
+| **`market://meta/discovery`** | **Dynamic catalog (v2.0)** — the tools and resources your plan can call, via FastMCP introspection (no static `if/else`), with `data_freshness` PG probe (5 source tables), `positioning` block (specialist_domains, trust_principles, what_we_do_NOT_provide, philosophy), `counts`, `notes`. Call this first to understand what FELPRA provides. |
 | `market://meta/tool-chains` | Recommended call sequences (`quick_analysis`, `deep_analysis`, `portfolio_check`, `symbol_deep_dive`) + dependency graph. |
 | `market://meta/pg-pool` | psycopg ConnectionPool stats — connection pressure monitoring (operator-only). |
 | `market://health` | Server health check. |
@@ -429,7 +429,7 @@ import asyncio, json
 from fastmcp import Client
 
 async def main():
-    async with Client("https://api.oneqaz.com/mcp") as client:
+    async with Client("https://api.felpra.ai/mcp") as client:
         result = await client.call_tool("get_prediction_accuracy", {})
     resp = json.loads(result.content[0].text)
 
@@ -483,8 +483,8 @@ All configuration is via environment variables:
 ## Docker
 
 ```bash
-docker build -t oneqaz-trading-mcp .
-docker run -p 8010:8010 -e DB_BACKEND=postgres -e PG_HOST=... -e PG_PASSWORD=... oneqaz-trading-mcp
+docker build -t felpra-trading-mcp .
+docker run -p 8010:8010 -e DB_BACKEND=postgres -e PG_HOST=... -e PG_PASSWORD=... felpra-trading-mcp
 ```
 
 ## Data backend (PostgreSQL)
@@ -518,12 +518,12 @@ Authoritative quotas live in [Access Policy](#access-policy) above. Quick recap:
 
 ## Privacy
 
-- **Hosted service** (`api.oneqaz.com`): the authoritative policy is <https://api.oneqaz.com/privacy>.
-  In short — no account is needed (connecting an AI app to a free OneQAZ account is optional);
+- **Hosted service** (`api.felpra.ai`): the authoritative policy is <https://api.felpra.ai/privacy>.
+  In short — no account is needed (connecting an AI app to a free FELPRA account is optional);
   per-request metadata (IP, user-agent, tool name, outcome, whitelisted arguments, client/protocol
   metadata, API-key fingerprint, and the account identifier if you connected one) is logged;
   **IP addresses and IP-derived session keys are irreversibly replaced after 12 months**; data is never sold.
-- **Self-hosting**: the package sends no telemetry to OneQAZ, and request logs go to *your* PostgreSQL.
+- **Self-hosting**: the package sends no telemetry to FELPRA, and request logs go to *your* PostgreSQL.
   Replace the bundled `/privacy` page with your own notice if you expose your deployment.
 
 Details: [PRIVACY.md](PRIVACY.md).
