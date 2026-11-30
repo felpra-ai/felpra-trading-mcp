@@ -132,7 +132,8 @@ claude plugin install felpra@felpra
 ```
 
 This repository no longer hosts a plugin. If you added it as a plugin marketplace earlier (plugin
-`felpra-trading`), remove that copy so you do not have two connections to the same server:
+`felpra-trading`), that plugin stops loading once Claude Code refreshes the marketplace. Remove it,
+then install `felpra` as above:
 
 ```bash
 claude plugin uninstall felpra-trading@felpra-trading-mcp

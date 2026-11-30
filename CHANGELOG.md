@@ -10,8 +10,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - The Claude plugin marketplace in this repository (`.claude-plugin/marketplace.json` and the
   `felpra-trading` plugin under `plugins/`). The Claude plugin now lives in
   [felpra-ai/felpra-skills](https://github.com/felpra-ai/felpra-skills) as `felpra`: the same
-  connector (`https://api.felpra.ai/mcp`) plus a skill. Installed copies of `felpra-trading` are no
-  longer updated; the README shows how to switch.
+  connector (`https://api.felpra.ai/mcp`) plus a skill. An installed `felpra-trading` stops loading
+  once Claude Code refreshes this marketplace (the plugin is no longer listed); the README shows how
+  to switch.
 
 ## [0.7.0] - 2026-11-27
 
