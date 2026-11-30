@@ -122,6 +122,23 @@ Claude Code: `claude mcp add --transport http felpra-trading https://api.felpra.
 Claude.ai and ChatGPT: add `https://api.felpra.ai/mcp` as a custom connector.
 VS Code and other clients: use their remote (HTTP) MCP server option with the same URL.
 
+**Claude plugin and skill.** The connector and a skill that tells Claude how to read FELPRA's numbers
+are packaged as one Claude plugin in [felpra-ai/felpra-skills](https://github.com/felpra-ai/felpra-skills)
+(install page: <https://felpra.ai/skill/>). In Claude Code:
+
+```bash
+claude plugin marketplace add felpra-ai/felpra-skills
+claude plugin install felpra@felpra
+```
+
+This repository no longer hosts a plugin. If you added it as a plugin marketplace earlier (plugin
+`felpra-trading`), remove that copy so you do not have two connections to the same server:
+
+```bash
+claude plugin uninstall felpra-trading@felpra-trading-mcp
+claude plugin marketplace remove felpra-trading-mcp
+```
+
 Try one of:
 - *"Call `get_daily_brief` and summarize the market for me."* — single-call overview, the AI follows `_next_actions` to deep-dive automatically.
 - *"Call `get_prediction_accuracy` and tell me whether to trust FELPRA."* — Trust Layer entry point, returns sample-count-weighted hit rates.
