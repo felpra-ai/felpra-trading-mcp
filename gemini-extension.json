@@ -1,0 +1,12 @@
+{
+  "name": "felpra-trading",
+  "version": "2.0.0",
+  "description": "Verifiable crypto / KR / US market intelligence for AI agents: regimes, signals with measured reliability, and a hash-chained prediction ledger. Not investment advice.",
+  "mcpServers": {
+    "felpra-trading": {
+      "httpUrl": "https://api.felpra.ai/mcp",
+      "timeout": 60000
+    }
+  },
+  "contextFileName": "GEMINI.md"
+}
