@@ -120,6 +120,8 @@ Claude Desktop's config file needs the `mcp-remote` bridge:
 
 Claude Code: `claude mcp add --transport http felpra-trading https://api.felpra.ai/mcp`.
 Claude.ai and ChatGPT: add `https://api.felpra.ai/mcp` as a custom connector.
+Gemini CLI / Antigravity CLI: `gemini extensions install https://github.com/felpra-ai/felpra-trading-mcp` (this repo is a Gemini extension: `gemini-extension.json` + `GEMINI.md`).
+Grok: grok.com → Connectors → New Connector → Custom → `https://api.felpra.ai/mcp`.
 VS Code and other clients: use their remote (HTTP) MCP server option with the same URL.
 
 **Claude plugin and skill.** The connector and a skill that tells Claude how to read FELPRA's numbers
