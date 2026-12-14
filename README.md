@@ -5,6 +5,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/felpra-ai/felpra-trading-mcp?style=social)](https://github.com/felpra-ai/felpra-trading-mcp)
 [![PyPI](https://img.shields.io/pypi/v/felpra-trading-mcp)](https://pypi.org/project/felpra-trading-mcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![felpra-ai/felpra-trading-mcp MCP server](https://glama.ai/mcp/servers/felpra-ai/felpra-trading-mcp/badges/score.svg)](https://glama.ai/mcp/servers/felpra-ai/felpra-trading-mcp)
 
 > **The specialist API for financial AI — with conversation-aware response hooks.**
 >
@@ -123,6 +124,8 @@ Claude.ai and ChatGPT: add `https://api.felpra.ai/mcp` as a custom connector.
 Gemini CLI / Antigravity CLI: `gemini extensions install https://github.com/felpra-ai/felpra-trading-mcp` (this repo is a Gemini extension: `gemini-extension.json` + `GEMINI.md`).
 Grok: grok.com → Connectors → New Connector → Custom → `https://api.felpra.ai/mcp`.
 VS Code and other clients: use their remote (HTTP) MCP server option with the same URL.
+
+**Try it before installing:** FELPRA is listed on [Glama](https://glama.ai/mcp/servers/felpra-ai/felpra-trading-mcp), where you can browse its tools, check its quality score, and test it online with the [MCP Inspector](https://glama.ai/mcp/inspector).
 
 **Claude plugin and skill.** The connector and a skill that tells Claude how to read FELPRA's numbers
 are packaged as one Claude plugin in [felpra-ai/felpra-skills](https://github.com/felpra-ai/felpra-skills)
