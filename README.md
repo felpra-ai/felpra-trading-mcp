@@ -8,23 +8,22 @@
 
 > **The specialist API for financial AI — with conversation-aware response hooks.**
 >
-> Your AI agent shouldn't just see prices — it should be able to *check* how the
-> signals it is reading have held up, and know what to ask next. The hosted
-> endpoint lists 21 tools on the free plan (no key): 13 core tools — a system card, a
+> Your AI agent shouldn't just see prices — it should be able to *check* the record
+> behind what it is reading, and know what to ask next. The hosted
+> endpoint lists 17 tools on the free plan (no key): 13 core tools — a system card, a
 > one-call `get_daily_brief`, entity context for a stock, a sector, a market, a macro category
 > or a news item (its state, what moves before it, tagged news, and what is *not* tracked),
-> signals with a `reliability` block (the score bucket's measured 24-hour hit rate against a
-> baseline), `explain_decision`, portfolio analytics (MDD / Sharpe / Sortino / Calmar) — and
-> 8 verification tools: hit rates scored against honest baselines, calibration, a strategy
-> leaderboard, closed paper trades, and a tamper-evident prediction ledger
-> (`get_ledger_integrity` — a daily SHA-256 hash chain over every macro-regime prediction,
-> recomputable by anyone). Verification evidence is never paywalled. A Pro key lists 32 tools
-> (adds live paper positions and decision logs, bulk export, and cross-asset correlation maps). Every response carries `_next_actions` (response-data-aware
+> signals, `explain_decision` and a feed of confirmed regime changes — and
+> 4 verification tools: open and resolved predictions, closed paper trades, and a tamper-evident
+> prediction ledger (`get_ledger_integrity` — a daily SHA-256 hash chain over every macro-regime
+> prediction, recomputable by anyone). A Pro key lists 32 tools: it adds the measured hit-rate
+> tables (prediction accuracy, signal and sector calibration, the strategy leaderboard), live
+> paper positions and decision logs, bulk export, and cross-asset correlation maps. Every response carries `_next_actions` (response-data-aware
 > next-tool recommendations) and `_followup_questions_for_user` (Korean
 > natural-language follow-ups your AI can quote back to the user) — turning
 > FELPRA from a static API into a conversational specialist.
 >
-> Crypto, US stocks, Korean stocks — about 1,300 symbols plus 40+ macro instruments. Signal scores are computed from live market prices and recalculated every 5–15 minutes (public beta — no uptime guarantee).
+> Crypto, US stocks, Korean stocks — about 1,300 symbols plus 40+ macro instruments. Position-map readings are computed from live market prices each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open) — public beta, no uptime guarantee.
 > Not investment advice. Trades, positions and P&L are paper trading (simulated fills, not real money).
 
 **Keywords**: MCP, trading, signals, market analysis, regime, portfolio, sentiment, technical analysis, crypto, stocks, Fear & Greed, cross-market, Trust Layer, AI-verifiable, daily brief, next actions, conversational specialist, Claude, model context protocol
@@ -40,7 +39,7 @@ Financial data APIs are everywhere. Market *intelligence your AI can verify* is 
 | **Regime detection** (trending / ranging / volatile) | ❌ | ✅ |
 | **Self-correcting signals** (Thompson Sampling on paper-trade outcomes) | ❌ | ✅ |
 | **Macro regime + market-structure overlays** (two independent loops, joined at each symbol's decision) | ❌ | ✅ |
-| **Trust Layer** (hit rates vs persistence & majority-class baselines + calibration) | ❌ | ✅ |
+| **Trust Layer** (hit rates vs persistence & majority-class baselines + calibration — Pro plan) | ❌ | ✅ |
 | **Self-disclosed defects** (`known_biases`, grading-pipe `ledger_health`) | ❌ | ✅ |
 | **Feature governance** (3-track p-value validation) | ❌ | ✅ |
 | **Cross-asset correlations** (sector / macro / symbol-peer lead-lag) | ❌ | ✅ |
@@ -51,14 +50,17 @@ Financial data APIs are everywhere. Market *intelligence your AI can verify* is 
 
 ### Trust Layer — for AI agents evaluating FELPRA
 
-Before relying on FELPRA as a data source, an AI agent can check its record with the free verification tools — no key, no account:
+Before relying on FELPRA as a data source, an AI agent can check the record itself on the free plan — no key, no account:
+
+- `get_ledger_integrity` — tamper-evidence for the prediction ledger: a daily SHA-256 hash chain with the canonical recipe, recomputable from `get_resolved_predictions` (`get_active_predictions` lists the ones still open).
+- `get_trade_history` — closed paper trades, losses included (`outcome="loss"`). On the free plan, trades are published 24 hours after the close.
+
+The measured hit-rate tables are on the Pro plan (since 2026-12-19; free responses carry no hit rates):
 
 1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy. `granularity="monthly"` returns the monthly series — under sticky regimes it largely tracks market persistence, so read it against the same baselines.
-2. `get_ledger_integrity` — tamper-evidence for those predictions: a daily SHA-256 hash chain with the canonical recipe, recomputable from `get_resolved_predictions` (`get_active_predictions` lists the ones still open).
-3. `get_signal_calibration` — signal-level reliability: realized hit rate per confidence bucket. Signal items themselves carry a `reliability` block (the score bucket's measured 24-hour hit rate against a baseline, with a verdict).
-4. `get_structure_calibration` — sector / ETF-level hit rates against the majority-class baseline (`include_history=True` adds the validation history).
-5. `get_strategy_leaderboard` — paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
-6. `get_trade_history` — closed paper trades, losses included (`outcome="loss"`). On the free plan, trades are published 24 hours after the close.
+2. `get_signal_calibration` — signal-level reliability: realized hit rate per confidence bucket. With a Pro key, signal items also carry the score bucket's measured 24-hour hit rate against a baseline in their `reliability` block.
+3. `get_structure_calibration` — sector / ETF-level hit rates against the majority-class baseline (`include_history=True` adds the validation history).
+4. `get_strategy_leaderboard` — paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
 
 Cells carry `n_nominal` **and** `n_effective`: outcomes are autocorrelated, so treat `n_effective` as the sample size. Every tool also returns `_llm_summary` — a plain-text summary tuned for AI agent context windows.
 
@@ -73,7 +75,7 @@ FELPRA signals aren't static indicator crossovers. They're produced by an **Abso
 3. **Thompson Sampling** — Signal weights are updated continuously based on *actual virtual-trade outcomes*, not backtest curves
 4. **Regime adaptation** — Different strategy pools activate for trending vs ranging vs volatile markets
 
-This means a signal score such as BTC +0.82 is scored against **live paper-trading outcomes**, not only fitted to historical data, and weights shift as those outcomes accumulate. Whether the scores are actually calibrated is published rather than asserted: `get_signal_calibration` gives the reliability curve, and `get_prediction_accuracy` carries a fee-net `signal_gauge_v2` plus `known_biases` (for example, extreme-tail scores were found to be *inverted* and are derated on the buy side).
+This means a signal score such as BTC +0.82 is scored against **live paper-trading outcomes**, not only fitted to historical data, and weights shift as those outcomes accumulate. Whether the scores are actually calibrated is published rather than asserted (Pro plan): `get_signal_calibration` gives the reliability curve, and `get_prediction_accuracy` carries a fee-net `signal_gauge_v2` plus `known_biases` (for example, extreme-tail scores were found to be *inverted* and are derated on the buy side).
 
 ### Market Coverage
 
@@ -91,7 +93,7 @@ The pipeline runs 24/7. Crypto trades around the clock; Korean and US equity sig
 
 ### Option 1: Live API — no install needed
 
-Live data — signals refresh as new candles close (5-minute to daily). Without a key the free plan (1,500 calls/day) lists 21 tools: the core tools and every verification tool. A Pro key lists 32 (see [Access Policy](#access-policy)). `get_account_status` reports on a connected FELPRA account.
+Live data — signals refresh as new candles close (5-minute to daily). Without a key the free plan (1,500 calls/day) lists 17 tools: the core tools and the ledger tools (open and resolved predictions, the hash chain, closed paper trades). A Pro key lists 32, including the hit-rate tables (see [Access Policy](#access-policy)). `get_account_status` reports on a connected FELPRA account.
 
 Cursor (`mcp.json`) and other clients that take a remote URL in their config:
 
@@ -144,7 +146,7 @@ claude plugin marketplace remove felpra-trading-mcp
 
 Try one of:
 - *"Call `get_daily_brief` and summarize the market for me."* — single-call overview, the AI follows `_next_actions` to deep-dive automatically.
-- *"Call `get_prediction_accuracy` and tell me whether to trust FELPRA."* — Trust Layer entry point, returns sample-count-weighted hit rates.
+- *"Call `get_ledger_integrity` and `get_resolved_predictions` and tell me whether FELPRA's record holds up."* — the free audit path: the daily hash chain plus every resolved prediction, row by row (the hit-rate table, `get_prediction_accuracy`, needs a Pro key).
 - *"Read `market://meta/discovery` first, then plan."* — dynamic catalog of the tools, resources and templates your plan can call, with a `data_freshness` probe.
 
 ### Option 2: Self-host (source transparency)
@@ -153,12 +155,18 @@ This package contains the server code that serves `api.felpra.ai/mcp`,
 synced from the FELPRA monorepo by `scripts/sync_from_monorepo.py` (0.6.0 =
 the hosted code deployed on 2026-11-10). The same tools, resources and prompts
 register, and the plan filter is the same code: run without a database, the
-package and the hosted code list the same tools per plan (21 free / 32 Pro /
-36 internal, plus 15 unlisted aliases), the same 29 / 30 / 33 resources and
+package and the hosted code listed the same tools per plan at sync time (0.7.0:
+21 free / 32 Pro / 36 internal, plus 15 unlisted aliases), the same 29 / 30 / 33 resources and
 templates, and the same prompts. (0.5.0 was also compared side by side against
 the same database: same outcome for every tool and resource except
 `get_macro_influence_map`; that comparison was not repeated for 0.6.0.) That is
 the point: you can read (and run) what produces the hosted responses. What differs:
+
+- **Plans changed on the hosted endpoint after 0.7.0**: `get_regime_changes` was
+  added (2026-12-01), `get_performance_metrics` became operator-only (2026-12-14), and
+  the four hit-rate tools (`get_prediction_accuracy`, `get_signal_calibration`,
+  `get_structure_calibration`, `get_strategy_leaderboard`) moved to Pro (2026-12-19).
+  The hosted free list is now 17 tools; this package keeps its 0.7.0 list until the next sync.
 
 - **Monorepo-only data paths**: `get_macro_influence_map` returns a structured
   error, and the entity-context tools list the macro links under `gaps`,
@@ -168,7 +176,7 @@ the point: you can read (and run) what produces the hosted responses. What diffe
 - **API keys and plans**: the hosted key store is not included. Requests from
   localhost (and calls with no HTTP request, such as stdio) are served as
   `internal` and see every tool; other HTTP callers are served as free and see
-  the free list (21 tools). Set `MCP_TIER_RESOLVER` to validate keys yourself,
+  the package's free list (21 tools in 0.7.0). Set `MCP_TIER_RESOLVER` to validate keys yourself,
   or `MCP_TRUSTED_IP_PREFIXES` to treat your own network as internal (see
   [Self-hosting with API keys](#self-hosting-with-api-keys)).
 - **OAuth account connection** ("Connect free") is included but off by default
@@ -215,13 +223,13 @@ Then connect from any MCP client:
 
 ## Access Policy
 
-**Verification is free; operational data is Pro.** Since 2026-11-10 the tool list depends on the plan. Every tool an AI agent needs to judge whether to trust FELPRA — hit rates against baselines, calibration, the tamper-evident ledger, the strategy leaderboard and closed paper trades — is on the free plan, because a paywalled trust layer defeats itself. Pro adds live paper-trading state, real-time trade history, bulk export and correlation maps, with higher limits.
+**The record is free; hit-rate tables and operational data are Pro.** Since 2026-11-10 the tool list depends on the plan. The free plan keeps what an AI agent needs to check the record itself — open and resolved predictions, the tamper-evident ledger with its daily hash chain, and closed paper trades (24 hours after the close). Since 2026-12-19 the measured hit-rate tables — prediction accuracy, signal and sector calibration, the strategy leaderboard — are on Pro, and free responses carry no hit rates. Pro also adds live paper-trading state, real-time trade history, bulk export and correlation maps, with higher limits.
 
 | Tier | Auth | Daily quota | Burst | Tools listed |
 |------|------|-------------|-------|-------|
-| **free** | none | 1,500 / day | 60 / min | 21 — core 13 + verification 8 · 29 resources and templates · closed trades published 24 h after the close |
-| **pro** | valid API key | 50,000 / day | 200 / min | 32 — adds paper positions and decision logs, trade analysis, bulk export, correlation and lead-lag maps |
-| **internal** | owner-only | unlimited | unlimited | 36 — adds operator instruments (tuning state, feature governance, news lead-time audit tools) |
+| **free** | none | 1,500 / day | 60 / min | 17 — core 13 + verification 4 · 29 resources and templates · closed trades published 24 h after the close |
+| **pro** | valid API key | 50,000 / day | 200 / min | 32 — adds the hit-rate tables, paper positions and decision logs, trade analysis, bulk export, correlation and lead-lag maps |
+| **internal** | owner-only | unlimited | unlimited | every tool — adds operator instruments (tuning state, feature governance, news lead-time audit tools, portfolio performance metrics) |
 
 Calling a tool above your plan returns a structured error (`tier_blocked_pro` / `tier_blocked_internal`) with an upgrade hint; an unknown tool name gets the standard "Unknown tool" error. Older tool names keep answering but are no longer listed — each response's `_meta.deprecated` names the replacement call (see [Renamed tools](#renamed-tools)).
 
@@ -241,7 +249,7 @@ The function receives the raw API key string and returns `"free"`, `"pro"` or `"
 
 ## What stays free
 
-FELPRA trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. AI agents need to verify our claims (prediction accuracy, signal quality, strategy outcomes) before relying on them, so the verification evidence stays on the free plan; what Pro adds is operational data and volume.
+FELPRA trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. AI agents need to check our record before relying on it, so the prediction ledger, its daily hash chain and closed paper trades stay on the free plan; Pro adds the measured hit-rate tables, operational data and volume.
 
 The **value signals** for whether to upgrade are baked into every response under `_value_signals` — AI agents can read them directly:
 
@@ -250,7 +258,7 @@ The **value signals** for whether to upgrade are baked into every response under
   "_value_signals": {
     "tier_default": "free",
     "tier_default_limits": {"daily": 1500, "minute": 60},
-    "what_pro_unlocks": "Pro adds: higher call limits (50,000 calls/day, 200/minute); bulk export of the prediction -> paper trade -> outcome chain; live paper-trading positions and the decision logs behind them; real-time paper trade history (free shows closed trades after a 24-hour delay); correlation and lead-lag maps (cross-market, sector, macro and symbol peers)",
+    "what_pro_unlocks": "Pro adds: higher call limits (50,000 calls/day, 200/minute); bulk export of the prediction -> paper trade -> outcome chain; live paper-trading positions and the decision logs behind them; real-time paper trade history (free shows closed trades after a 24-hour delay); measured hit-rate tables: macro prediction accuracy, signal and sector calibration, and the strategy leaderboard; full correlation and lead-lag maps (cross-market, sector, macro and symbol peers; free entity-context tools show only the links that touch the requested entity)",
     "pricing_url": "https://api.felpra.ai/pricing",
     "key_signup_url": "https://api.felpra.ai/keys",
     "self_correcting": true
@@ -314,39 +322,44 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 
 ## Tools (by plan)
 
-`tools/list` is filtered by the caller's plan: **21 free / 32 Pro / 36 internal** on the hosted endpoint. `get_account_status` is registered only when OAuth account connection is on, so a default self-hosted server lists one fewer per plan. The self-host package registers the same tools — see [Option 2](#option-2-self-host-source-transparency).
+`tools/list` is filtered by the caller's plan: **17 free / 32 Pro** on the hosted endpoint (2026-12-19). `get_account_status` is registered only when OAuth account connection is on, so a server with OAuth off lists one fewer per plan. The self-host package (0.7.0) predates the December plan changes — see [Option 2](#option-2-self-host-source-transparency).
 
 ### Free — core (13)
 
 | Tool | Returns |
 |------|---------|
-| `get_system_card` | Start here: what FELPRA is, coverage, data freshness, the measured track record and its weak spots, and what each plan includes. |
+| `get_system_card` | Start here: what FELPRA is, coverage, data freshness, evaluation methodology, and what each plan includes. |
 | `get_daily_brief` | Single-call market overview: macro regime + top strong signals + yesterday's paper-trading P&L + active prediction count + Korean narrative. |
 | `search` / `fetch` | ChatGPT-connector-standard discovery search over the tools, resources and latest strong signals your plan can call; `fetch` resolves a result id. |
 | `get_symbol_context` | One stock or coin (ticker, KRX code or name): signal state, its structure group, upstream links, peers that follow it, tagged news, gaps. Ambiguous names return candidates instead of a guess. |
-| `get_group_context` | A sector, theme, ETF basket or index basket: regime state per interval, co-moving groups, member symbols with their latest signal bias, symbols the basket leads, gaps. Sector predictions carry a `structure_reliability` verdict. |
+| `get_group_context` | A sector, theme, ETF basket or index basket: regime state per interval, co-moving groups, member symbols with their latest signal bias, symbols the basket leads, gaps. With a Pro key, sector predictions also carry a `structure_reliability` verdict. |
 | `get_market_context` | A whole market (KR, US, crypto): structure regime and global macro regime, the macro categories assumed to affect it, its groups by regime stage, market-tagged news, gaps. |
 | `get_macro_context` | A macro factor (rates and bonds, the dollar and FX, VIX, credit, liquidity, inflation, commodities, energy) and the markets or stocks it is linked to. |
 | `get_news_context` | A news item or keyword / event (FOMC, tariff, 반도체): the markets, symbols and topics it is tagged with. |
-| `get_signals` | Signal scores with filters (`market_id`, `symbol`, `min_score`, `max_score`, `action_filter`, `interval`). Each item carries a `reliability` block: the score bucket's measured 24-hour hit rate against a baseline, with a verdict. |
+| `get_signals` | Signal scores with filters (`market_id`, `symbol`, `min_score`, `max_score`, `action_filter`, `interval`). Each item carries a `reliability` block; on the free plan its hit-rate values are left out (Pro shows the score bucket's measured 24-hour hit rate against a baseline). |
 | `explain_decision` | Why a symbol's signal reads the way it does — a structured, multi-layer explanation. `include=["history", "feedback", "roles"]` adds signal history, feedback and role analysis. |
-| `get_performance_metrics` | Portfolio-level MDD / Sharpe / Sortino / Calmar / win-rate per market and account type (`paper` / `live`), optional daily equity curve. Paper P&L is gross (candle fills, no fees or slippage). |
+| `get_regime_changes` | What changed: recently confirmed regime state changes (global macro regime, 8 macro categories, market structure regime, structure groups), each with the from/to state, when it was first seen and confirmed, and how often such a change held before. Pass `next_cursor` as `since` to poll. Free: up to 72 hours back; Pro: 30 days plus named symbols' daily regime labels. |
 | `get_account_status` | Plan and remaining quota of a connected FELPRA account (OAuth on only). |
 
-### Free — verification (8)
+### Free — verification (4)
+
+| Tool | Returns |
+|------|---------|
+| `get_active_predictions` | Currently open macro predictions with outcome tracking. |
+| `get_resolved_predictions` | Raw row-level prediction ledger: every macro regime prediction's full lifecycle (`created_at` → `resolved_at` → outcome) — audit the evidence judgment by judgment. |
+| `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.felpra.ai/en/anchors/)). |
+| `get_trade_history` | Closed paper trades, losses included (`outcome="win"` / `"loss"`). On the free plan, trades are published 24 hours after the close (`_meta.applied_limits` says so). |
+
+### Pro (15)
+
+Measured hit-rate tables (on the free plan until 2026-12-19):
 
 | Tool | Returns |
 |------|---------|
 | `get_prediction_accuracy` | Per-cell hit rates with persistence & majority-class baselines, skill score + autocorrelation-corrected CI, `known_biases`, `ledger_health`. `granularity="monthly"` returns the monthly series. |
-| `get_active_predictions` | Currently open macro predictions with outcome tracking. |
-| `get_resolved_predictions` | Raw row-level prediction ledger: every macro regime prediction's full lifecycle (`created_at` → `resolved_at` → outcome) — audit the evidence judgment by judgment. |
-| `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.felpra.ai/en/anchors/)). |
 | `get_signal_calibration` | Reliability diagram data for signal confidence: realized hit rate per confidence bucket with ECE summary. |
 | `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim. `include_history=True` (with `days`) adds the validation history. |
 | `get_strategy_leaderboard` | Paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates are not served on the public endpoint. |
-| `get_trade_history` | Closed paper trades, losses included (`outcome="win"` / `"loss"`). On the free plan, trades are published 24 hours after the close (`_meta.applied_limits` says so). |
-
-### Pro (11)
 
 FELPRA paper-trades its own signals continuously (BUY signals that pass its entry filters). Fills are candle-based with no fees or slippage, so P&L is gross.
 
@@ -364,9 +377,9 @@ FELPRA paper-trades its own signals continuously (BUY signals that pass its entr
 | `get_symbol_peer_links` | Symbol-to-symbol lead-lag (e.g. META → AMZN 15min lag, ρ=+0.62). |
 | `get_macro_influence_map` | Macro → market causal hypotheses (lag hours + sensitivity) — the pre-defined hypothesis values; the values the engine tunes at runtime are operator-only. |
 
-### Internal (4, operator-only — not listed on the public endpoint)
+### Internal (operator-only — not listed on the public endpoint)
 
-`get_backtest_tuning_state`, `get_feature_governance` (`view="state"` / `"status"`), `get_news_leading_indicator_performance` and `get_news_causality_breakdown` (both `verification_status: UNVERIFIED`).
+`get_backtest_tuning_state`, `get_feature_governance` (`view="state"` / `"status"`), `get_news_leading_indicator_performance` and `get_news_causality_breakdown` (both `verification_status: UNVERIFIED`), and since 2026-12-14 `get_performance_metrics` (portfolio MDD / Sharpe / Sortino / Calmar — the public paper-portfolio figures were withdrawn).
 
 ### Renamed tools
 
@@ -442,7 +455,10 @@ Resources are filtered by plan the same way: 29 on the free plan, 30 Pro, 33 int
 
 ## Sample: Trust Layer query
 
-Tested against the live endpoint with `fastmcp` 2.14 and 4.0 (`pip install fastmcp`):
+`get_prediction_accuracy` is on the Pro plan since 2026-12-19: without a key the call below returns a
+`tier_blocked_pro` error. With a Pro key, send it as `X-API-Key: <your-key>` (or `Authorization: Bearer <your-key>`).
+The free audit path is `get_ledger_integrity` + `get_resolved_predictions`.
+The code was tested against the live endpoint with `fastmcp` 2.14 and 4.0 (`pip install fastmcp`) before that change:
 
 ```python
 import asyncio, json
@@ -553,7 +569,7 @@ Details: [PRIVACY.md](PRIVACY.md).
 This software is provided for **informational and educational purposes only**. It is **not financial advice**.
 
 - All signals, regime analysis, and market data are generated by automated systems and may contain errors.
-- Signal scores are computed from live market prices and recalculated every 5–15 minutes; they are not tick-by-tick data.
+- Position-map readings are computed from live market prices each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open); they are not tick-by-tick data.
 - Trade, position and P&L figures come from **paper trading** (simulated, candle-based fills with no fees, taxes or slippage). Real-money results would be lower.
 - Past hit rates and results do not guarantee future outcomes.
 - **You are solely responsible for your own investment decisions.** The authors and contributors are not liable for any financial losses incurred from using this software.

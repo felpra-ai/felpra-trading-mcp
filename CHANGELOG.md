@@ -6,6 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+- README: the hosted endpoint's plans as of 2026-12-19 — the free plan lists 17 tools; the four hit-rate
+  tools (`get_prediction_accuracy`, `get_signal_calibration`, `get_structure_calibration`,
+  `get_strategy_leaderboard`) are on Pro and free responses carry no hit rates; `get_regime_changes` was
+  added (2026-12-01) and `get_performance_metrics` is operator-only (2026-12-14). The package code is
+  unchanged (0.7.0) and keeps its 0.7.0 plan table until the next sync.
+
 ### Removed
 - The Claude plugin marketplace in this repository (`.claude-plugin/marketplace.json` and the
   `felpra-trading` plugin under `plugins/`). The Claude plugin now lives in
