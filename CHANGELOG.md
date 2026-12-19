@@ -16,6 +16,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   request fields kept up to 90 days (was "IP up to 12 months" here — the hosted policy changed on
   2026-11-11 and this summary was not updated), response identifier and response contents (2026-11-04),
   API keys stored as hashes, server-log IP masking, incident notice, and the FELPRA name (2026-11-27).
+- README: "How signals are generated" described the AbsoluteZero self-play loop and Thompson-sampling
+  signal weights of the old signal engine, stopped on 2026-12-11. It now describes the position map
+  engine (four roles judged separately under fixed rules), what AbsoluteZero does now (builds
+  position maps; kept as internal comparison records) and where the old engine's records stay.
+  The strategy leaderboard is described as strategy-search backtests and self-play, not paper
+  trading, as the tool's own caveat says.
 
 ### Removed
 - The Claude plugin marketplace in this repository (`.claude-plugin/marketplace.json` and the

@@ -37,7 +37,7 @@ Financial data APIs are everywhere. Market *intelligence your AI can verify* is 
 | Price / OHLCV data | ✅ | ✅ |
 | Technical indicators | ✅ | ✅ |
 | **Regime detection** (trending / ranging / volatile) | ❌ | ✅ |
-| **Self-correcting signals** (Thompson Sampling on paper-trade outcomes) | ❌ | ✅ |
+| **Per-role position map** (timing / trend / swing / regime, each judged on its own — no single combined score) | ❌ | ✅ |
 | **Macro regime + market-structure overlays** (two independent loops, joined at each symbol's decision) | ❌ | ✅ |
 | **Trust Layer** (hit rates vs persistence & majority-class baselines + calibration — Pro plan) | ❌ | ✅ |
 | **Self-disclosed defects** (`known_biases`, grading-pipe `ledger_health`) | ❌ | ✅ |
@@ -60,22 +60,23 @@ The measured hit-rate tables are on the Pro plan (since 2026-12-19; free respons
 1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy. `granularity="monthly"` returns the monthly series — under sticky regimes it largely tracks market persistence, so read it against the same baselines.
 2. `get_signal_calibration` — signal-level reliability: realized hit rate per confidence bucket. With a Pro key, signal items also carry the score bucket's measured 24-hour hit rate against a baseline in their `reliability` block.
 3. `get_structure_calibration` — sector / ETF-level hit rates against the majority-class baseline (`include_history=True` adds the validation history).
-4. `get_strategy_leaderboard` — paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
+4. `get_strategy_leaderboard` — the old signal engine's strategy pool, per symbol: strategy-search backtests and self-play on historical bars, not paper trading and not output of the current engine. Each row is the best of many tried strategies (selection bias). Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
 
 Cells carry `n_nominal` **and** `n_effective`: outcomes are autocorrelated, so treat `n_effective` as the sample size. Every tool also returns `_llm_summary` — a plain-text summary tuned for AI agent context windows.
 
 > **Operator-only instruments are not part of the public trust chain.** Tuning state, feature governance and the news lead-time tools (`verification_status: UNVERIFIED` while the lead/anticipation methodology is audited) are operator tools and are not listed on the public endpoint.
 
-### How signals are generated
+### How the readings are generated
 
-FELPRA signals aren't static indicator crossovers. They're produced by an **AbsoluteZero-style self-play loop**:
+Since 2026-12-11 the per-symbol readings come from the **position map engine**, which replaced the old signal engine:
 
-1. **Strategy generation** — RL pipeline creates candidate strategies per regime
-2. **Self-play simulation** — Strategies compete against each other in simulated markets
-3. **Thompson Sampling** — Signal weights are updated continuously based on *actual virtual-trade outcomes*, not backtest curves
-4. **Regime adaptation** — Different strategy pools activate for trending vs ranging vs volatile markets
+1. **Four roles, judged separately** — timing, trend, swing and regime each read only their own interval's candle indicators under fixed rules (`rule_version`). There is no combined score.
+2. **Rule classification** — each role reads UP, DOWN or NEUTRAL, or INSUFFICIENT when there is too little evidence to give a direction. These are rule classifications, not likelihoods or a trading edge, and no measured hit rate is published for these rules yet.
+3. **Every cycle, from live prices** — crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open. During a session the latest bar may still be forming; after the close the roles use the last session's confirmed bars. Each reading carries its decision time and data time.
 
-This means a signal score such as BTC +0.82 is scored against **live paper-trading outcomes**, not only fitted to historical data, and weights shift as those outcomes accumulate. Whether the scores are actually calibrated is published rather than asserted (Pro plan): `get_signal_calibration` gives the reliability curve, and `get_prediction_accuracy` carries a fee-net `signal_gauge_v2` plus `known_biases` (for example, extreme-tail scores were found to be *inverted* and are derated on the buy side).
+**AbsoluteZero** — the strategy self-play loop this section used to describe — no longer generates strategies. Since 2026-11-12 it builds position maps from the collected candle history: for each past market position, per symbol and across the market, which way price went afterwards (up, flat or down). The maps are kept as internal comparison records; they do not set the public readings.
+
+The old signal engine (strategy pools with Thompson-sampling weights) was stopped on 2026-12-11 and is no longer recalculated. Its records stay in the history tools, labeled as past: `get_signal_calibration` and `get_strategy_leaderboard` (Pro plan) and `get_trade_history`.
 
 ### Market Coverage
 
@@ -87,13 +88,13 @@ This means a signal score such as BTC +0.82 is scored against **live paper-tradi
 | Macro | rates, FX, futures, ETFs | bonds · credit · FX · liquidity · commodities · energy · inflation · volatility | 40+ |
 | Market structure | ETFs / sector baskets | per-market groups for structure analysis | ~180 |
 
-The pipeline runs 24/7. Crypto trades around the clock; Korean and US equity signals follow each exchange's session. Candle intervals: crypto 15m / 30m / 4h / 1d, KR and US 5m / 15m / 30m / 1d. Signals, regime detection, paper trading and Trust Layer scoring run continuously on top of them. Signal scores are recalculated from live prices every 5 minutes for Korean and US stocks (during sessions) and every 15 minutes for crypto; the indicators of a bar that is still forming keep the values computed when that bar opened, and macro regimes update daily.
+The pipeline runs 24/7. Crypto trades around the clock; Korean and US equity signals follow each exchange's session. Candle intervals: crypto 15m / 30m / 4h / 1d, KR and US 5m / 15m / 30m / 1d. Position map readings, regime detection, paper trading and Trust Layer scoring run continuously on top of them. Position map readings are recomputed from live prices every 15 minutes for crypto and every 5 minutes for Korean and US stocks while the market is open; macro regimes update daily.
 
 ## Quick Start
 
 ### Option 1: Live API — no install needed
 
-Live data — signals refresh as new candles close (5-minute to daily). Without a key the free plan (1,500 calls/day) lists 17 tools: the core tools and the ledger tools (open and resolved predictions, the hash chain, closed paper trades). A Pro key lists 32, including the hit-rate tables (see [Access Policy](#access-policy)). `get_account_status` reports on a connected FELPRA account.
+Live data — position map readings are recomputed each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open). Without a key the free plan (1,500 calls/day) lists 17 tools: the core tools and the ledger tools (open and resolved predictions, the hash chain, closed paper trades). A Pro key lists 32, including the hit-rate tables (see [Access Policy](#access-policy)). `get_account_status` reports on a connected FELPRA account.
 
 Cursor (`mcp.json`) and other clients that take a remote URL in their config:
 
@@ -249,7 +250,7 @@ The function receives the raw API key string and returns `"free"`, `"pro"` or `"
 
 ## What stays free
 
-FELPRA trading data is **paper-trading evidence** generated by a self-correcting Thompson-sampling system. None of it is user-fund PII. AI agents need to check our record before relying on it, so the prediction ledger, its daily hash chain and closed paper trades stay on the free plan; Pro adds the measured hit-rate tables, operational data and volume.
+FELPRA trading data is **paper-trading evidence** (simulated fills at live market prices, not real money). None of it is user-fund PII. AI agents need to check our record before relying on it, so the prediction ledger, its daily hash chain and closed paper trades stay on the free plan; Pro adds the measured hit-rate tables, operational data and volume.
 
 The **value signals** for whether to upgrade are baked into every response under `_value_signals` — AI agents can read them directly:
 
@@ -359,7 +360,7 @@ Measured hit-rate tables (on the free plan until 2026-12-19):
 | `get_prediction_accuracy` | Per-cell hit rates with persistence & majority-class baselines, skill score + autocorrelation-corrected CI, `known_biases`, `ledger_health`. `granularity="monthly"` returns the monthly series. |
 | `get_signal_calibration` | Reliability diagram data for signal confidence: realized hit rate per confidence bucket with ECE summary. |
 | `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim. `include_history=True` (with `days`) adds the validation history. |
-| `get_strategy_leaderboard` | Paper-tested RL strategies, measured per symbol. Synthesized GLOBAL win rates are not served on the public endpoint. |
+| `get_strategy_leaderboard` | The old signal engine's strategy pool, per symbol — strategy-search backtests and self-play on historical bars, not paper trading. Synthesized GLOBAL win rates are not served on the public endpoint. |
 
 FELPRA paper-trades its own signals continuously (BUY signals that pass its entry filters). Fills are candle-based with no fees or slippage, so P&L is gross.
 
