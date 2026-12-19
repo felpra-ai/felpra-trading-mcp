@@ -13,7 +13,7 @@
 > endpoint lists 17 tools on the free plan (no key): 13 core tools — a system card, a
 > one-call `get_daily_brief`, entity context for a stock, a sector, a market, a macro category
 > or a news item (its state, what moves before it, tagged news, and what is *not* tracked),
-> signals, `explain_decision` and a feed of confirmed regime changes — and
+> per-role position map readings (`get_signals`), `explain_decision` and a feed of confirmed regime changes — and
 > 4 verification tools: open and resolved predictions, closed paper trades, and a tamper-evident
 > prediction ledger (`get_ledger_integrity` — a daily SHA-256 hash chain over every macro-regime
 > prediction, recomputable by anyone). A Pro key lists 32 tools: it adds the measured hit-rate
@@ -58,7 +58,7 @@ Before relying on FELPRA as a data source, an AI agent can check the record itse
 The measured hit-rate tables are on the Pro plan (since 2026-12-19; free responses carry no hit rates):
 
 1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy. `granularity="monthly"` returns the monthly series — under sticky regimes it largely tracks market persistence, so read it against the same baselines.
-2. `get_signal_calibration` — signal-level reliability: realized hit rate per confidence bucket. With a Pro key, signal items also carry the score bucket's measured 24-hour hit rate against a baseline in their `reliability` block.
+2. `get_signal_calibration` — the old signal engine's reliability record (that engine stopped on 2026-12-11): realized hit rate per confidence bucket of its scores. The current position map readings have no published hit rate yet.
 3. `get_structure_calibration` — sector / ETF-level hit rates against the majority-class baseline (`include_history=True` adds the validation history).
 4. `get_strategy_leaderboard` — the old signal engine's strategy pool, per symbol: strategy-search backtests and self-play on historical bars, not paper trading and not output of the current engine. Each row is the best of many tried strategies (selection bias). Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
 
@@ -330,15 +330,15 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 | Tool | Returns |
 |------|---------|
 | `get_system_card` | Start here: what FELPRA is, coverage, data freshness, evaluation methodology, and what each plan includes. |
-| `get_daily_brief` | Single-call market overview: macro regime + top strong signals + yesterday's paper-trading P&L + active prediction count + Korean narrative. |
-| `search` / `fetch` | ChatGPT-connector-standard discovery search over the tools, resources and latest strong signals your plan can call; `fetch` resolves a result id. |
-| `get_symbol_context` | One stock or coin (ticker, KRX code or name): signal state, its structure group, upstream links, peers that follow it, tagged news, gaps. Ambiguous names return candidates instead of a guess. |
-| `get_group_context` | A sector, theme, ETF basket or index basket: regime state per interval, co-moving groups, member symbols with their latest signal bias, symbols the basket leads, gaps. With a Pro key, sector predictions also carry a `structure_reliability` verdict. |
+| `get_daily_brief` | Single-call market overview: per market, how many symbols each position map role reads as UP, DOWN, NEUTRAL or INSUFFICIENT in its latest cycle, plus the global macro regime, the open prediction count and a Korean narrative. The old signal engine's ranked signals and session trade counts are not served as current values. |
+| `search` / `fetch` | ChatGPT-connector-standard discovery search over the tools, resources and per-symbol position map states your plan can call; `fetch` resolves a result id. |
+| `get_symbol_context` | One stock or coin (ticker, KRX code or name): its four position map roles (direction, evidence and bar state), its structure group, upstream links, peers that follow it, tagged news, gaps. Ambiguous names return candidates instead of a guess. |
+| `get_group_context` | A sector, theme, ETF basket or index basket: regime state per interval, co-moving groups, member symbols (each with the old signal engine's last bias, from before it stopped on 2026-12-11), symbols the basket leads, gaps. With a Pro key, sector predictions also carry a `structure_reliability` verdict. |
 | `get_market_context` | A whole market (KR, US, crypto): structure regime and global macro regime, the macro categories assumed to affect it, its groups by regime stage, market-tagged news, gaps. |
 | `get_macro_context` | A macro factor (rates and bonds, the dollar and FX, VIX, credit, liquidity, inflation, commodities, energy) and the markets or stocks it is linked to. |
 | `get_news_context` | A news item or keyword / event (FOMC, tariff, 반도체): the markets, symbols and topics it is tagged with. |
-| `get_signals` | Signal scores with filters (`market_id`, `symbol`, `min_score`, `max_score`, `action_filter`, `interval`). Each item carries a `reliability` block; on the free plan its hit-rate values are left out (Pro shows the score bucket's measured 24-hour hit rate against a baseline). |
-| `explain_decision` | Why a symbol's signal reads the way it does — a structured, multi-layer explanation. `include=["history", "feedback", "roles"]` adds signal history, feedback and role analysis. |
+| `get_signals` | Position map readings (`full_data.position_map`): for a symbol its four roles (timing, trend, swing, regime — UP, DOWN, NEUTRAL or INSUFFICIENT), for a market the counts per role and one row per symbol, with the cycle's decision time and data time. Filters: `market_id`, `symbol`, `interval`, `bias_filter`. The old signal engine's scored rows are not served as current values (`gaps` says so). |
+| `explain_decision` | Explained the old signal engine's decisions for a symbol. Since that engine stopped (2026-12-11) its decisions are not served as current values; the response points to `get_symbol_context` for the current per-role state. |
 | `get_regime_changes` | What changed: recently confirmed regime state changes (global macro regime, 8 macro categories, market structure regime, structure groups), each with the from/to state, when it was first seen and confirmed, and how often such a change held before. Pass `next_cursor` as `since` to poll. Free: up to 72 hours back; Pro: 30 days plus named symbols' daily regime labels. |
 | `get_account_status` | Plan and remaining quota of a connected FELPRA account (OAuth on only). |
 
@@ -362,7 +362,7 @@ Measured hit-rate tables (on the free plan until 2026-12-19):
 | `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim. `include_history=True` (with `days`) adds the validation history. |
 | `get_strategy_leaderboard` | The old signal engine's strategy pool, per symbol — strategy-search backtests and self-play on historical bars, not paper trading. Synthesized GLOBAL win rates are not served on the public endpoint. |
 
-FELPRA paper-trades its own signals continuously (BUY signals that pass its entry filters). Fills are candle-based with no fees or slippage, so P&L is gross.
+Paper trading: the old signal engine's paper book stopped with it on 2026-12-11; its closed trades stay in `get_trade_history`, labeled as past. Since 2026-12-18 these Pro tools also carry the position map engine's paper book — holdings, entry and exit decisions, and closed trades one by one (no aggregate win rate or cumulative return). Fills are simulated with no fees, taxes or slippage, so P&L is gross.
 
 | Tool | Returns |
 |------|---------|

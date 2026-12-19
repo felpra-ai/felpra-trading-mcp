@@ -22,6 +22,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   position maps; kept as internal comparison records) and where the old engine's records stay.
   The strategy leaderboard is described as strategy-search backtests and self-play, not paper
   trading, as the tool's own caveat says.
+- README: tool descriptions follow what the hosted endpoint returns since the old signal engine
+  stopped (2026-12-11): `get_signals`, `get_symbol_context`, `get_daily_brief` and `search` serve the
+  position map's per-role readings, and the old engine's scores, ranked signals and `reliability`
+  hit rates are not served as current values; `explain_decision` points to `get_symbol_context`;
+  `get_signal_calibration` is the old engine's record. Paper trading: the old engine's book stopped
+  with it, and since 2026-12-18 the Pro tools also carry the position map engine's paper book.
 
 ### Removed
 - The Claude plugin marketplace in this repository (`.claude-plugin/marketplace.json` and the
