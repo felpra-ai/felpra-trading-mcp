@@ -12,6 +12,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `get_strategy_leaderboard`) are on Pro and free responses carry no hit rates; `get_regime_changes` was
   added (2026-12-01) and `get_performance_metrics` is operator-only (2026-12-14). The package code is
   unchanged (0.7.0) and keeps its 0.7.0 plan table until the next sync.
+- PRIVACY.md and README follow the hosted policy as revised 2026-11-27 (it already applied): identifying
+  request fields kept up to 90 days (was "IP up to 12 months" here — the hosted policy changed on
+  2026-11-11 and this summary was not updated), response identifier and response contents (2026-11-04),
+  API keys stored as hashes, server-log IP masking, incident notice, and the FELPRA name (2026-11-27).
 
 ### Removed
 - The Claude plugin marketplace in this repository (`.claude-plugin/marketplace.json` and the

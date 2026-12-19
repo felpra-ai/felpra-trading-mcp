@@ -558,7 +558,8 @@ Authoritative quotas live in [Access Policy](#access-policy) above. Quick recap:
   In short — no account is needed (connecting an AI app to a free FELPRA account is optional);
   per-request metadata (IP, user-agent, tool name, outcome, whitelisted arguments, client/protocol
   metadata, API-key fingerprint, and the account identifier if you connected one) is logged;
-  **IP addresses and IP-derived session keys are irreversibly replaced after 12 months**; data is never sold.
+  **identifying fields are kept up to 90 days** — then IP addresses and session keys are irreversibly
+  replaced and the rest deleted (the hosted policy has the exact list); data is never sold.
 - **Self-hosting**: the package sends no telemetry to FELPRA, and request logs go to *your* PostgreSQL.
   Replace the bundled `/privacy` page with your own notice if you expose your deployment.
 
