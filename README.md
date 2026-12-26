@@ -10,21 +10,21 @@
 >
 > Your AI agent shouldn't just see prices — it should be able to *check* the record
 > behind what it is reading, and know what to ask next. The hosted
-> endpoint lists 17 tools on the free plan (no key): 13 core tools — a system card, a
+> endpoint offers core tools on the free plan (no key): a system card, a
 > one-call `get_daily_brief`, entity context for a stock, a sector, a market, a macro category
 > or a news item (its state, what moves before it, tagged news, and what is *not* tracked),
 > per-role position map readings (`get_signals`), `explain_decision` and a feed of confirmed regime changes — and
-> 4 verification tools: open and resolved predictions, closed paper trades, and a tamper-evident
+> verification tools for open and resolved predictions and a tamper-evident
 > prediction ledger (`get_ledger_integrity` — a daily SHA-256 hash chain over every macro-regime
-> prediction, recomputable by anyone). A Pro key lists 32 tools: it adds the measured hit-rate
-> tables (prediction accuracy, signal and sector calibration, the strategy leaderboard), live
-> paper positions and decision logs, bulk export, and cross-asset correlation maps. Every response carries `_next_actions` (response-data-aware
+> prediction, recomputable by anyone). Pro features include measured hit-rate
+> tables (prediction accuracy, signal and sector calibration)
+> and cross-asset correlation maps. Every response carries `_next_actions` (response-data-aware
 > next-tool recommendations) and `_followup_questions_for_user` (Korean
 > natural-language follow-ups your AI can quote back to the user) — turning
 > FELPRA from a static API into a conversational specialist.
 >
 > Crypto, US stocks, Korean stocks — about 1,300 symbols plus 40+ macro instruments. Position-map readings are computed from live market prices each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open) — public beta, no uptime guarantee.
-> Not investment advice. Trades, positions and P&L are paper trading (simulated fills, not real money).
+> Not investment advice.
 
 **Keywords**: MCP, trading, signals, market analysis, regime, portfolio, sentiment, technical analysis, crypto, stocks, Fear & Greed, cross-market, Trust Layer, AI-verifiable, daily brief, next actions, conversational specialist, Claude, model context protocol
 
@@ -53,14 +53,12 @@ Financial data APIs are everywhere. Market *intelligence your AI can verify* is 
 Before relying on FELPRA as a data source, an AI agent can check the record itself on the free plan — no key, no account:
 
 - `get_ledger_integrity` — tamper-evidence for the prediction ledger: a daily SHA-256 hash chain with the canonical recipe, recomputable from `get_resolved_predictions` (`get_active_predictions` lists the ones still open).
-- `get_trade_history` — closed paper trades, losses included (`outcome="loss"`). On the free plan, trades are published 24 hours after the close.
 
 The measured hit-rate tables are on the Pro plan (since 2026-12-19; free responses carry no hit rates):
 
 1. `get_prediction_accuracy` — per-cell hit rates for macro → market forecasts across 8 macro categories, served **with the null models needed to read them**: persistence accuracy (regimes are sticky, so raw accuracy mostly measures persistence), `skill_score` with an autocorrelation-corrected `skill_ci_95`, and the majority-class baseline (`beats_majority_baseline`). Also carries `known_biases` (self-measured defects) and `ledger_health` (grading-pipe liveness). Judge cells by skill and baselines, never by raw accuracy. `granularity="monthly"` returns the monthly series — under sticky regimes it largely tracks market persistence, so read it against the same baselines.
 2. `get_signal_calibration` — the old signal engine's reliability record (that engine stopped on 2026-12-11): realized hit rate per confidence bucket of its scores. The current position map readings have no published hit rate yet.
 3. `get_structure_calibration` — sector / ETF-level hit rates against the majority-class baseline (`include_history=True` adds the validation history).
-4. `get_strategy_leaderboard` — the old signal engine's strategy pool, per symbol: strategy-search backtests and self-play on historical bars, not paper trading and not output of the current engine. Each row is the best of many tried strategies (selection bias). Synthesized GLOBAL win rates (a median of strategies, not trades) are not served on the public endpoint.
 
 Cells carry `n_nominal` **and** `n_effective`: outcomes are autocorrelated, so treat `n_effective` as the sample size. Every tool also returns `_llm_summary` — a plain-text summary tuned for AI agent context windows.
 
@@ -76,7 +74,7 @@ Since 2026-12-11 the per-symbol readings come from the **position map engine**, 
 
 **AbsoluteZero** — the strategy self-play loop this section used to describe — no longer generates strategies. Since 2026-11-12 it builds position maps from the collected candle history: for each past market position, per symbol and across the market, which way price went afterwards (up, flat or down). The maps are kept as internal comparison records; they do not set the public readings.
 
-The old signal engine (strategy pools with Thompson-sampling weights) was stopped on 2026-12-11 and is no longer recalculated. Its records stay in the history tools, labeled as past: `get_signal_calibration` and `get_strategy_leaderboard` (Pro plan) and `get_trade_history`.
+The old signal engine (strategy pools with Thompson-sampling weights) was stopped on 2026-12-11 and is no longer recalculated. Its signal calibration is historical.
 
 ### Market Coverage
 
@@ -94,7 +92,7 @@ The pipeline runs 24/7. Crypto trades around the clock; Korean and US equity sig
 
 ### Option 1: Live API — no install needed
 
-Live data — position map readings are recomputed each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open). Without a key the free plan (1,500 calls/day) lists 17 tools: the core tools and the ledger tools (open and resolved predictions, the hash chain, closed paper trades). A Pro key lists 32, including the hit-rate tables (see [Access Policy](#access-policy)). `get_account_status` reports on a connected FELPRA account.
+Live data — position map readings are recomputed each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open). See [Access Policy](#access-policy) for hosted access.
 
 Cursor (`mcp.json`) and other clients that take a remote URL in their config:
 
@@ -167,7 +165,7 @@ the point: you can read (and run) what produces the hosted responses. What diffe
   added (2026-12-01), `get_performance_metrics` became operator-only (2026-12-14), and
   the four hit-rate tools (`get_prediction_accuracy`, `get_signal_calibration`,
   `get_structure_calibration`, `get_strategy_leaderboard`) moved to Pro (2026-12-19).
-  The hosted free list is now 17 tools; this package keeps its 0.7.0 list until the next sync.
+  This package keeps its 0.7.0 list until the next sync. The hosted endpoint no longer provides the strategy leaderboard on any public plan.
 
 - **Monorepo-only data paths**: `get_macro_influence_map` returns a structured
   error, and the entity-context tools list the macro links under `gaps`,
@@ -224,12 +222,12 @@ Then connect from any MCP client:
 
 ## Access Policy
 
-**The record is free; hit-rate tables and operational data are Pro.** Since 2026-11-10 the tool list depends on the plan. The free plan keeps what an AI agent needs to check the record itself — open and resolved predictions, the tamper-evident ledger with its daily hash chain, and closed paper trades (24 hours after the close). Since 2026-12-19 the measured hit-rate tables — prediction accuracy, signal and sector calibration, the strategy leaderboard — are on Pro, and free responses carry no hit rates. Pro also adds live paper-trading state, real-time trade history, bulk export and correlation maps, with higher limits.
+The hosted endpoint does not provide paper positions, entry or exit decisions, closed trades, trade outcomes or the legacy strategy leaderboard on any public plan. This also applies to historical records and bulk exports.
 
 | Tier | Auth | Daily quota | Burst | Tools listed |
 |------|------|-------------|-------|-------|
-| **free** | none | 1,500 / day | 60 / min | 17 — core 13 + verification 4 · 29 resources and templates · closed trades published 24 h after the close |
-| **pro** | valid API key | 50,000 / day | 200 / min | 32 — adds the hit-rate tables, paper positions and decision logs, trade analysis, bulk export, correlation and lead-lag maps |
+| **free** | none | 1,500 / day | 60 / min | Core and prediction verification tools |
+| **pro** | valid API key | 50,000 / day | 200 / min | Includes calibration, correlation and lead-lag tools |
 | **internal** | owner-only | unlimited | unlimited | every tool — adds operator instruments (tuning state, feature governance, news lead-time audit tools, portfolio performance metrics) |
 
 Calling a tool above your plan returns a structured error (`tier_blocked_pro` / `tier_blocked_internal`) with an upgrade hint; an unknown tool name gets the standard "Unknown tool" error. Older tool names keep answering but are no longer listed — each response's `_meta.deprecated` names the replacement call (see [Renamed tools](#renamed-tools)).
@@ -250,7 +248,7 @@ The function receives the raw API key string and returns `"free"`, `"pro"` or `"
 
 ## What stays free
 
-FELPRA trading data is **paper-trading evidence** (simulated fills at live market prices, not real money). None of it is user-fund PII. AI agents need to check our record before relying on it, so the prediction ledger, its daily hash chain and closed paper trades stay on the free plan; Pro adds the measured hit-rate tables, operational data and volume.
+The prediction ledger and its daily hash chain are separate from the internal paper-trading books.
 
 The **value signals** for whether to upgrade are baked into every response under `_value_signals` — AI agents can read them directly:
 
@@ -259,7 +257,6 @@ The **value signals** for whether to upgrade are baked into every response under
   "_value_signals": {
     "tier_default": "free",
     "tier_default_limits": {"daily": 1500, "minute": 60},
-    "what_pro_unlocks": "Pro adds: higher call limits (50,000 calls/day, 200/minute); bulk export of the prediction -> paper trade -> outcome chain; live paper-trading positions and the decision logs behind them; real-time paper trade history (free shows closed trades after a 24-hour delay); measured hit-rate tables: macro prediction accuracy, signal and sector calibration, and the strategy leaderboard; full correlation and lead-lag maps (cross-market, sector, macro and symbol peers; free entity-context tools show only the links that touch the requested entity)",
     "pricing_url": "https://api.felpra.ai/pricing",
     "key_signup_url": "https://api.felpra.ai/keys",
     "self_correcting": true
@@ -275,7 +272,6 @@ Tool responses carry fields for both AI agents and human end-users:
 |-------|----------|---------|
 | `full_data` | AI | Raw evidence for trust verification |
 | `disclaimer`, `is_investment_advice`, `is_real_money`, `data_classification` | Both | Compliance envelope on every response (`false` / `false` / `research_information_only`) |
-| `paper_trading_notice` | Both | Only on responses that carry trades, positions or P&L (hosted endpoint): those figures are paper trading, not real money |
 | `timestamp`, `request_id`, `_source` | AI | Response time, a request id to quote when reporting issues, and the serving origin / data source |
 | `_contract` | AI | Status / external / derived / unified **resources** only: provenance + entity + assessment + confidence (schema-versioned). Tools do not carry it. |
 | `_llm_summary` | AI | Multi-line narrative |
@@ -319,11 +315,11 @@ FELPRA doesn't just return data; it tells your AI **what to ask next**.
 - `_next_actions` — for the AI agent. Maximum 3 entries. Includes pre-filled `args`. Driven by **response data**, not a static dependency graph (e.g. weak category detection only fires when `accuracy < 0.5 + samples >= 30`).
 - `_followup_questions_for_user` — for the end-user. Korean natural-language. Quote them verbatim or translate.
 
-Result: a typical session goes from 7+ generic calls (AI guessing what's next) to 4 targeted calls that surface the real story (drift, weak categories, synth-vs-measured leaderboard splits).
+Result: a typical session goes from 7+ generic calls (AI guessing what's next) to 4 targeted calls that surface the real story (drift, weak categories).
 
 ## Tools (by plan)
 
-`tools/list` is filtered by the caller's plan: **17 free / 32 Pro** on the hosted endpoint (2026-12-19). `get_account_status` is registered only when OAuth account connection is on, so a server with OAuth off lists one fewer per plan. The self-host package (0.7.0) predates the December plan changes — see [Option 2](#option-2-self-host-source-transparency).
+`tools/list` is filtered by the caller's plan on the hosted endpoint. `get_account_status` is registered only when OAuth account connection is on, so a server with OAuth off lists one fewer per plan. The self-host package (0.7.0) predates the December plan changes — see [Option 2](#option-2-self-host-source-transparency).
 
 ### Free — core (13)
 
@@ -342,16 +338,15 @@ Result: a typical session goes from 7+ generic calls (AI guessing what's next) t
 | `get_regime_changes` | What changed: recently confirmed regime state changes (global macro regime, 8 macro categories, market structure regime, structure groups), each with the from/to state, when it was first seen and confirmed, and how often such a change held before. Pass `next_cursor` as `since` to poll. Free: up to 72 hours back; Pro: 30 days plus named symbols' daily regime labels. |
 | `get_account_status` | Plan and remaining quota of a connected FELPRA account (OAuth on only). |
 
-### Free — verification (4)
+### Free — prediction verification
 
 | Tool | Returns |
 |------|---------|
 | `get_active_predictions` | Currently open macro predictions with outcome tracking. |
 | `get_resolved_predictions` | Raw row-level prediction ledger: every macro regime prediction's full lifecycle (`created_at` → `resolved_at` → outcome) — audit the evidence judgment by judgment. |
 | `get_ledger_integrity` | Tamper-evidence for the prediction ledger: a daily SHA-256 hash chain over all created/resolved macro-regime prediction rows, with the exact canonical recipe published so any third party can recompute and verify. Each UTC day is hashed once it closes and chained to every prior day, so a later silent edit breaks recomputation. Note the scope: forecast horizons are 0–24h and many predictions resolve within the day they were created, so the chain proves nothing changed *after* a day closed — not that a hash existed before each outcome. Public anchors are additionally timestamped to the Bitcoin blockchain via OpenTimestamps ([ledger anchors](https://blog.felpra.ai/en/anchors/)). |
-| `get_trade_history` | Closed paper trades, losses included (`outcome="win"` / `"loss"`). On the free plan, trades are published 24 hours after the close (`_meta.applied_limits` says so). |
 
-### Pro (15)
+### Pro
 
 Measured hit-rate tables (on the free plan until 2026-12-19):
 
@@ -360,18 +355,11 @@ Measured hit-rate tables (on the free plan until 2026-12-19):
 | `get_prediction_accuracy` | Per-cell hit rates with persistence & majority-class baselines, skill score + autocorrelation-corrected CI, `known_biases`, `ledger_health`. `granularity="monthly"` returns the monthly series. |
 | `get_signal_calibration` | Reliability diagram data for signal confidence: realized hit rate per confidence bucket with ECE summary. |
 | `get_structure_calibration` | Sector / ETF-level hit rates with the majority-class baseline needed to read them — measurement, not an edge claim. `include_history=True` (with `days`) adds the validation history. |
-| `get_strategy_leaderboard` | The old signal engine's strategy pool, per symbol — strategy-search backtests and self-play on historical bars, not paper trading. Synthesized GLOBAL win rates are not served on the public endpoint. |
 
-Paper trading: the old signal engine's paper book stopped with it on 2026-12-11; its closed trades stay in `get_trade_history`, labeled as past. Since 2026-12-18 these Pro tools also carry the position map engine's paper book — holdings, entry and exit decisions, and closed trades one by one (no aggregate win rate or cumulative return). Fills are simulated with no fees, taxes or slippage, so P&L is gross.
+Paper-trading records and the legacy strategy leaderboard are excluded from hosted public access. The internal books are retained.
 
 | Tool | Returns |
 |------|---------|
-| `get_positions` | Open paper positions with ROI (`pnl="profit"` / `"loss"` filters). |
-| `get_position_detail` | Single position deep-dive. |
-| `get_strategy_distribution` | Position counts by strategy. |
-| `analyze_trades` | Aggregate trade analytics. |
-| `get_decisions` | The decision log behind the paper book — `track="B"` signal → decision transitions, `track="A"` LLM decision logs. |
-| `get_trade_outcomes_bulk` | Cursor-paginated bulk export of the prediction → trade → outcome chain (paper trades with realized P&L, each linked best-effort — same symbol, 2h window — to the signal prediction that preceded entry). |
 | `get_cross_market_correlation` | Cross-market correlation matrix. |
 | `get_sector_correlations` | Intra-market ETF / sector correlation matrix + auto-cluster (60d window, 6h refresh). |
 | `get_macro_causality_graph` | Lag-aware causality between 8 macro categories (bonds / vix / forex / credit / inflation / liquidity / commodities / energy). |
@@ -388,9 +376,6 @@ These names keep answering at the plan of the tool that replaced them, but are n
 
 | Old name | Call instead |
 |---|---|
-| `get_profitable_positions` / `get_losing_positions` | `get_positions(pnl="profit" / "loss")` |
-| `get_winning_trades` / `get_losing_trades` | `get_trade_history(outcome="win" / "loss")` |
-| `get_latest_decisions` / `get_llm_trading_decisions` | `get_decisions(track="B" / "A")` |
 | `get_signal_detail` | `explain_decision(include=["history", "feedback"])` |
 | `get_role_analysis` | `explain_decision(include=["roles"])` |
 | `get_monthly_accuracy_trend` | `get_prediction_accuracy(granularity="monthly")` |
@@ -400,7 +385,7 @@ These names keep answering at the plan of the tool that replaced them, but are n
 
 ## Resources (17 static + 17 templates)
 
-Resources are filtered by plan the same way: 29 on the free plan, 30 Pro, 33 internal. Pro: `market://{market_id}/positions/snapshot` (`market://{market_id}/positions` answers but is not listed — same data). Operator-only: `market://meta/pg-pool`, `market://{market_id}/external/causality`, `market://derived/event-leading`. Everything else is free. On the free plan `market://{market_id}/status` and `market://all/summary` omit the paper-position summary and the last-24-hour trade block.
+Resources are filtered by plan. Paper positions and trade-history summaries are excluded from hosted public responses, including market status and the all-market summary.
 
 ### Meta — discovery & introspection
 
@@ -435,7 +420,6 @@ Resources are filtered by plan the same way: 29 on the free plan, 30 Pro, 33 int
 |--------------|---------|
 | `market://global/category/{category}` | `market://global/category/bonds` |
 | `market://{market_id}/status` | `market://crypto/status` |
-| `market://{market_id}/positions/snapshot` (Pro) | `market://crypto/positions/snapshot` |
 | `market://{market_id}/structure` | `market://kr_stock/structure` |
 | `market://{market_id}/structure/group/{group_id}` | `market://kr_stock/structure/group/SEMICONDUCTOR` |
 | `market://{market_id}/signals/summary` | `market://crypto/signals/summary` |
@@ -572,7 +556,6 @@ This software is provided for **informational and educational purposes only**. I
 
 - All signals, regime analysis, and market data are generated by automated systems and may contain errors.
 - Position-map readings are computed from live market prices each cycle (crypto every 15 minutes; Korean and US stocks every 5 minutes while the market is open); they are not tick-by-tick data.
-- Trade, position and P&L figures come from **paper trading** (simulated, candle-based fills with no fees, taxes or slippage). Real-money results would be lower.
 - Past hit rates and results do not guarantee future outcomes.
 - **You are solely responsible for your own investment decisions.** The authors and contributors are not liable for any financial losses incurred from using this software.
 - This is not a registered investment advisor, broker-dealer, or financial planner.
